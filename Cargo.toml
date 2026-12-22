@@ -3,4 +3,17 @@ name = "clustard"
 version = "0.0.1"
 edition = "2024"
 
+[features]
+default = ["postgres"]
+# Postgres coordination store (DESIGN § 14). Stubbed scaffold; the driver
+# deps (deadpool-postgres, tokio-postgres, rustls/ring) land with Stage 3.
+postgres = []
+# Shared in-process store pair for multi-node tests (DESIGN § 5).
+test-util = []
+
 [dependencies]
+async-trait = "0.1.92"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["rt", "net", "io-util", "sync", "time"] }
+twox-hash = "2.1.5"
+uuid = { version = "1.29.3", features = ["v4"] }
