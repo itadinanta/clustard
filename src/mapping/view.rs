@@ -12,8 +12,8 @@
 
 #![allow(dead_code)] // scaffold: seed, framing and placement helpers gain readers with the Stage 1 bodies.
 
-use crate::store::Member;
-use crate::target::TargetId;
+use crate::core::TargetId;
+use crate::topology::Member;
 
 /// Fixed xxHash64 seed for placement scores and view hashes ("CLST" in
 /// ASCII; DESIGN § 4). Part of the wire-stable protocol: never change

@@ -18,7 +18,7 @@
 
 #![allow(dead_code)] // scaffold: the codec and its types gain users with the Stage 2 transport.
 
-use crate::{error::Result, target::TargetId};
+use crate::core::{Result, TargetId};
 
 /// Wire magic: `0x434C5354` ("CLST") — same value as the placement hash
 /// seed but an independent literal (header check, not a hash input).

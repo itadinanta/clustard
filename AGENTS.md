@@ -14,8 +14,16 @@ goes to the git log.
 
 ## Status (as of 2026-12-22)
 
-- Fresh cargo scaffold: single crate `clustard` v0.1.0, edition 2024,
-  placeholder `src/lib.rs`. **Docs only — no implementation yet.**
+- Cargo scaffold: single crate `clustard` v0.0.1, edition 2024. `src/`
+  holds the **full DESIGN § 15 module tree as stubs** — public types,
+  traits and signatures with invariant docs, every body `todo!()`
+  (`#[allow(dead_code)]` per file until the stage bodies land). Tree is
+  **one directory per module** (`core/`, `topology/`, `mapping/`,
+  `serialization/`, `transport/`, `routing/`, `api/`), public API
+  re-exported at the crate root. Quality gates (`test`,
+  `clippy --all-targets`, `fmt --check`, rustdoc `-D warnings`) pass on
+  the scaffold. **No concrete implementation yet.** Note: `Cargo.toml`
+  says 0.0.1 (this file previously claimed 0.1.0 — owner to settle).
 - The design's two halves: Layer 1 (coordination core) is a **port** of
   verified rnkr-rs code (Stage 1–2, its tests green 2026-12-17); Layer 2
   (ask/tell fabric) is **proposed**, unverified until its tests exist —

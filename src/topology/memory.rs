@@ -18,10 +18,9 @@ use std::{
 use async_trait::async_trait;
 
 use crate::{
-    error::Result,
-    identity::NodeIdentity,
-    store::{Epoch, LeaseStore, Member, MembershipStore},
-    target::TargetId,
+    core::{NodeIdentity, Result, TargetId},
+    mapping::{Epoch, LeaseStore},
+    topology::{Member, MembershipStore},
 };
 
 /// Shared tables behind the handle; `Clone` hands out another view of the

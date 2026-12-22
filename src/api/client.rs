@@ -24,8 +24,12 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::{
-    error::Result, identity::NodeIdentity, proto::Frame, registry::Registry, store::Member,
-    target::TargetId, transport::PeerPool, view::ClusterView,
+    core::{NodeIdentity, Result, TargetId},
+    mapping::ClusterView,
+    routing::Registry,
+    serialization::Frame,
+    topology::Member,
+    transport::PeerPool,
 };
 
 /// Ask/tell handle handed out by a running node (R-ID-3).

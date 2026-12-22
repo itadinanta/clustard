@@ -14,10 +14,9 @@ use std::{sync::Mutex, time::Duration};
 use async_trait::async_trait;
 
 use crate::{
-    error::Result,
-    identity::NodeIdentity,
-    store::{Epoch, LeaseStore, Member, MembershipStore},
-    target::TargetId,
+    core::{NodeIdentity, Result, TargetId},
+    mapping::{Epoch, LeaseStore},
+    topology::{Member, MembershipStore},
 };
 
 /// The epoch the stub grants: stable at 1, there is no holder change to

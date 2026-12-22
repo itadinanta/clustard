@@ -21,14 +21,12 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::{
-    client::Client,
-    config::Config,
-    error::Result,
-    identity::NodeIdentity,
-    registry::{EphemeralTarget, Factory, Registry},
-    store::{LeaseStore, MembershipStore},
+    api::Client,
+    core::{Config, NodeIdentity, Result},
+    mapping::{ClusterView, LeaseStore},
+    routing::{EphemeralTarget, Factory, Registry},
+    topology::{Member, MembershipStore},
     transport::{PeerPool, Transport},
-    view::ClusterView,
 };
 
 /// Entry point for building a node: identity, advertise address, the
@@ -168,7 +166,7 @@ impl ClusterNode {
     /// Swap the view and react (rnkr `apply_view` analogue): registry
     /// ephemeral move-out scan + release/unload of moved-away targets,
     /// close connections to departed members (R-MEM-6, § 3.1, § 10).
-    async fn apply_view(&self, members: Vec<crate::store::Member>) {
+    async fn apply_view(&self, members: Vec<Member>) {
         let _ = members;
         todo!()
     }

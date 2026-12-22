@@ -26,10 +26,9 @@ use async_trait::async_trait;
 use std::time::Duration;
 
 use crate::{
-    error::Result,
-    identity::NodeIdentity,
-    store::{Epoch, LeaseStore, Member, MembershipStore},
-    target::TargetId,
+    core::{NodeIdentity, Result, TargetId},
+    mapping::{Epoch, LeaseStore},
+    topology::{Member, MembershipStore},
 };
 
 /// Where the two tables live: schema name plus an optional table-name

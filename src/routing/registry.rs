@@ -20,7 +20,10 @@ use std::{collections::HashMap, sync::Arc};
 use async_trait::async_trait;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
-use crate::{error::Result, store::Epoch, target::TargetId, view::ClusterView};
+use crate::{
+    core::{Result, TargetId},
+    mapping::{ClusterView, Epoch},
+};
 
 /// The application's create-or-refuse callback (DESIGN § 9.1, R-PLC-11).
 ///
@@ -158,7 +161,7 @@ impl Registry {
     pub(crate) async fn allocate(
         &self,
         view: &ClusterView,
-        me: &crate::identity::NodeIdentity,
+        me: &crate::core::NodeIdentity,
     ) -> Result<EphemeralTarget> {
         let _ = (view, me);
         todo!()

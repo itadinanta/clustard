@@ -537,28 +537,49 @@ text`):
 
 ## 15. Crate layout
 
+Directory per architectural module (owner reorganization 2026-12-22;
+public items re-exported at the crate root, so `clustard::ClusterNode`
+and `clustard::api::ClusterNode` name the same type):
+
 ```text
 clustard/
   Cargo.toml            # single crate; features: postgres (default), test-util
   query/queries.toml    # SQL catalog (postgres.cluster)
   src/
-    lib.rs              # re-exports, crate docs
-    identity.rs         # NodeIdentity
-    target.rs           # TargetId
-    view.rs             # ClusterView, HRW score, content hash (+ golden tests)
-    store.rs            # traits, Member, Epoch, Error
-    store_stub.rs       # single-node stub pair
-    store_memory.rs     # test-util in-process store pair
-    store_postgres.rs   # PostgresStore (feature postgres)
-    proto.rs            # frame codec, caps
-    transport.rs        # peer conns: reader/writer tasks, dial (establishment seam), handshake
-    node.rs             # ClusterNode: poll loop, shutdown
-    registry.rs         # live-target actors, activation single-flight, ephemeral registry
-    client.rs           # Client: ask/tell, pending table, retries
-    config.rs           # Config + validation
-    error.rs
+    lib.rs              # module decls + root re-exports, crate docs
+    core/               # common basics
+      config.rs         # Config + validation
+      error.rs          # Error, Result
+      identity.rs       # NodeIdentity
+      target.rs         # TargetId
+    topology/           # cluster topology — the node lease table
+      membership.rs     # MembershipStore trait, Member
+      stub.rs           # single-node stub pair
+      memory.rs         # test-util in-process store pair
+      postgres.rs       # PostgresStore (feature postgres)
+    mapping/            # target → node mapping
+      view.rs           # ClusterView, HRW score, content hash (+ golden tests)
+      lease.rs          # LeaseStore trait (target lease table), Epoch
+    serialization/
+      codec.rs          # frame codec, caps (crate-internal)
+    transport/          # message transport (crate-internal)
+      peer.rs           # establishment seam: Transport, TcpTransport
+      connection.rs     # peer conns: reader/writer tasks, handshake, pool
+    routing/
+      registry.rs       # live-target actors, activation single-flight,
+                        # ephemeral registry
+    api/
+      node.rs           # ClusterNode: poll loop, shutdown
+      client.rs         # Client: ask/tell, pending table, retries
   tests/                # integration: view golden, codec, 3-node fabric (memory store)
 ```
+
+Note: the `LeaseStore` **trait** is mapping (the target lease table)
+while its **implementations** sit beside the backend types in
+`topology/` — one type per backend implements both traits (ADR-0001
+"D1 refinement"), so the impl blocks follow the backend, not the trait.
+`serialization/` and `transport/` are `pub mod` shells around
+crate-internal items; callers reach them only through `api/`.
 
 Dependencies (resolve with `cargo add`, hoist to `[workspace.dependencies]`
 if it becomes a workspace): `tokio`, `async-trait`, `twox-hash`, `uuid`
@@ -648,7 +669,7 @@ Consequences:
    activation + per-target dispatch (`registry`); 3-node in-process
    integration suite on loopback TCP. This is the differentiating layer;
    it lands fully CI-testable with `MemoryStore`.
-3. **Stage 3 — Postgres store**: `store_postgres` + `query/queries.toml`
+3. **Stage 3 — Postgres store**: `topology/postgres.rs` + `query/queries.toml`
    catalog, live suite `CLUSTARD_POSTGRES_TEST=1` (CAS/expiry/epoch
    semantics + 3-node e2e against compose PG 19).
 4. **Stage 4 — exclusive ownership + hardening**: `Ownership::Exclusive`,

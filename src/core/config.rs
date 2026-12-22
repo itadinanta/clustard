@@ -126,7 +126,7 @@ impl Config {
     /// renew interval, poll interval ≤ membership TTL (heartbeats must
     /// outrun expiry), activation timeout > 0, mailbox capacity > 0, ask
     /// timeout ≥ activation timeout.
-    pub fn validate(&self) -> crate::error::Result<()> {
+    pub fn validate(&self) -> crate::core::Result<()> {
         let _ = self;
         todo!()
     }
