@@ -1,0 +1,642 @@
+# clustard — Design
+
+Canonical record of design decisions and verified semantics, in the style
+of rnkr-rs's `DESIGN.md`. Status markers: **[verified-in-rnkr]** = ported
+from rnkr-rs and already verified there (Stage 1–2, tests green
+2026-12-17); **[proposed]** = new in clustard, pending its own verification
+(spikes/tests). Read `docs/REQUIREMENTS.md` for the requirement ids (R-…).
+
+Parent decision: `../../rnkr-rs/docs/adr/0001-cluster-architecture.md`
+(Accepted, Q1–Q5 resolved). This library extracts D1 (DB membership), D2-c
+(HRW) and D4 (lease CAS + epoch) and adds the ask/tell layer that replaces
+D3's role for new users.
+
+## 1. Positioning
+
+clustard is a library, not a service. One crate:
+
+- **Layer 1 — coordination** (extracted from rnkr-rs `rnkr-cluster`):
+  identity, membership/lease store traits + Postgres/stub implementations,
+  the pure HRW `ClusterView`, the node poll loop.
+- **Layer 2 — fabric** (new): a framed binary protocol over TCP between
+  cluster members, and the **ask/tell** client with delivery retries,
+  NACK handling and correlated responses.
+- **Layer 3 — application seam** (new): an activation **factory** plus
+  per-target actor instances with tell/ask; clustard activates the target
+  (create-or-drop, § 9.1) and delivers messages for the targets the
+  node's view places on it.
+
+**The parties of messaging are target ids, not nodes** (owner clarification
+2026-12-22): a node hosts the target ids its view places on it plus the
+ephemeral ids apps allocate on it, and every message is a target→target
+exchange (`from`, `target`, payload). In rnkr-rs terms the parties are
+`[partition+leaderboard_id]` values.
+
+No rnkr-rs dependency; no serde in the crate (ADR-0003 spirit); actix/HTTP
+nowhere. rnkr-rs may later adopt clustard for `rnkr-cluster` (§ 16).
+
+## 2. Identity and hosting
+
+**[verified-in-rnkr]** `NodeIdentity { name: String, boot_id: Uuid }`:
+the **name** is the placement token (HRW input, restart-stable, StatefulSet
+`POD_NAME`); the **boot id** is the incarnation token (UUIDv4 minted at
+process start, never persisted, equality-only). Every process start is a
+new holder of everything, which is what closes the identity-reuse hole in
+leases (ADR-0001 D1 refinement). Ported verbatim.
+
+**[proposed]** **The parties are target ids.** A node is a *host*: the set
+of targets it serves is exactly what its current view places on it (§ 4,
+R-PLC-5) plus the ephemeral targets allocated on request (§ 3.1).
+Messages flow target→target; node identity exists for membership,
+incarnation fencing and the connection handshake, never as a message
+party.
+
+**Reply addressing** (R-MSG-3): every message carries its sender's target
+id (`from`), and a node originates messages only as a target it hosts
+(R-ID-4) — so the `from` id's HRW owner *is* the sending node, and an
+ask's response, routed by the ordinary placement rules, arrives back at
+the requester. Two ways to be a valid `from`: a domain target the view
+places here, or an allocated ephemeral id (§ 3.1). The uniform send-time
+check is `view.owner(from) == self` (§ 7) — allocated ids pass it by
+construction, so there is no special case.
+
+**HRW subset property** (basis of reply routing under churn): a target
+owned by X under view V remains owned by X under every view V′ ⊆ V with
+X ∈ V′ — peers with subset views therefore always route replies to the
+same host. A peer whose view *gained* a member scoring higher for `from`
+misroutes → the receiver has no pending ask for `(from, msg_id)` and
+discards quietly → the requester's ask times out → the caller retries
+(R-MSG-4/7). Accepted and documented; the same property bounds allocated
+targets' lifetime (§ 3.1).
+
+## 3. TargetId
+
+**[proposed]** `TargetId(Vec<u8>)` — an opaque binary blob, capped by config
+(default 1 KiB). No structure is imposed; apps that compose keys (e.g.
+rnkr-rs's `(partition, id)`) do so with their own framing *before* handing
+bytes over, so placement stays a pure function of bytes (§ 4).
+`Clone + Eq + Hash + Ord`, cheap, `Debug` as escaped hex.
+
+### 3.1 Allocation — ephemeral targets (R-PLC-7..10)
+
+**[proposed]** The app can ask the node for a target id that hashes *here*
+— a reply identity for client code with no domain target (owner
+clarification 2026-12-22: **explicit, application-requested allocation**;
+the earlier implicit per-node "home key" is superseded):
+
+```text
+candidate = prefix? ‖ node_name ‖ 0x00 ‖ boot_id_bytes ‖ nonce_be32
+alloc():  random-start counter nonce; first winner of
+          view.owner(candidate) == self      (probe cap § 12)
+```
+
+- Cost: expected N candidates × N member hashes for N members —
+  microseconds; fails only `AllocExhausted`, or `NoView` on an empty
+  first view.
+- The boot id inside the id: a restart's allocations are fresh ids, so
+  stale traffic addressed to a previous incarnation's ids lands in an
+  empty registry and dies quietly.
+- **Pure placement**: no store write, no coordination, no peer message.
+  The node keeps the id in a local ephemeral registry (capacity § 12);
+  the `EphemeralTarget` handle is RAII — dropping it unregisters. Nothing
+  global needs cleanup: an unknown id simply meets the factory, which
+  refuses it (§ 9.1), or fails placement elsewhere (discard rule).
+- **Guarantee** (R-PLC-9): owned by this node under the allocating view
+  and every subset view still containing it — membership *removal* can
+  never move an allocated id (HRW monotonicity, § 2). Membership
+  *addition* can: nothing fences future members into or out of placement,
+  so this bound is inherent, not an implementation gap.
+- **Move-out**: applying a new view scans the ephemeral registry; ids the
+  new view no longer places here fire a `watch_moved` signal + warn log.
+  Inbound frames then hit the ordinary discard rule (§ 7), and in-flight
+  asks fail through the ordinary timeout path; the app's recovery is to
+  re-allocate — ids are cheap. Ergonomics sugar (auto re-alloc,
+  indirection records) is open question Q6 (REQUIREMENTS § 15).
+- **Never leased** (owner ruling 2026-12-22, R-PLC-10): ephemeral ids are
+  coordination-free — no lease-table write, ever. Consequence: when a
+  view change moves the id away, inbound and return traffic hits the
+  ordinary discard rule and in-flight asks time out — an **accepted
+  reliability limitation**, not a bug. Durable reply delivery
+  (AMQP/RabbitMQ-style queues or store-and-forward) is the recorded
+  remedy, deliberately out of the initial stages (§ 17).
+- **Factory interaction**: activation fires for inbound messages to any
+  owned, not-live target (§ 9.1) — including ephemeral-shaped ids this
+  node never allocated (stale or spoofed). Apps whose factory creates
+  domain state per id (rnkr-rs: leaderboards) must refuse foreign-shaped
+  ids: frame domain targets with a distinguishing prefix or tag byte so
+  `activate` can tell them apart.
+- **Uniqueness**: node name + boot id + random-start nonce make
+  cross-node and cross-incarnation collisions negligible; there is no
+  global uniqueness *claim* — a target id is just bytes.
+
+## 4. ClusterView and placement
+
+**[verified-in-rnkr]** Structure and mechanics ported from
+`rnkr-cluster/src/view.rs`; one change: keys are **bytes**, not strings.
+
+- `Member { node_id: String, boot_id: String, address: String }` — the
+  store's row shape; liveness is the store-side TTL and never part of it.
+- `ClusterView::new(members)`: sort by `(node_id, boot_id, address)`, hash
+  the sorted rows to one `u64` = **content hash**; equality of hashes is
+  the only change signal (no stored generation — TTL expiry changes the
+  set without writes).
+- Placement: `owner(target) = argmax over live members of score(name,
+  target)`; ties break to the lexicographically smallest `node_id` (sorted
+  rows + strict `>`). `None` only for the empty view.
+- **Hash (pinned)**: xxHash64, fixed seed **`0x434C5354` ("CLST")** over
+  length-prefixed fields — each field written as its 8-byte LE length then
+  its bytes (rnkr-rs framing; the seed differs: clustard is its own
+  protocol, § 16). Never `std` `DefaultHasher` (unspecified algorithm/key).
+  `score = xxh64(seed, field(name) ‖ bytes(target))`.
+- Golden vectors pin seed, framing, scores and content hashes; changing
+  any of them is a coordinated-rollout event, not a silent one.
+
+## 5. Persistence seam — traits
+
+**[verified-in-rnkr]** Ported from `rnkr-cluster/src/store.rs`, generalized:
+`BoardKey` → `TargetId`, `LeaderboardLeaseStore` → `LeaseStore`. Two
+traits, one implementation type per backend implementing **both**
+(ADR-0001 D1 refinement #4).
+
+```text
+trait MembershipStore { heartbeat(me, ttl); members() -> live rows; leave(me); }
+
+trait LeaseStore { try_acquire(target, me, ttl) -> Option<Epoch>;
+                   renew(me, targets, ttl) -> still-held set;
+                   release(target, me); release_all(me); }
+```
+
+- All expiry **store-side** (`now()` / row TTL); node clocks never enter
+  the protocol. `Epoch = i64`. Holder identity is the pair
+  `(node_id, boot_id)`. Release **expires and keeps the row** (epoch
+  monotonicity, ADR-0001 D4 amendment).
+- `Error::Store(String)` + `Result<T>` alias.
+- Implementations: `PostgresStore` (§ 14), `StubStore` (single-node:
+  self-row on heartbeat, epoch-1 grants, no-op releases — one code path
+  for both modes), and a `MemoryStore` behind a `test-util` feature: a
+  shared `Arc`-behind-Mutex pair of tables with the same CAS/expiry
+  semantics, enabling multi-node integration tests with no external store.
+  MemoryStore is test-only; production seams stay Postgres (+ Cassandra
+  later via the same trait pair).
+
+## 6. Wire protocol
+
+**[proposed]** Framed binary over TCP. No serde, no HTTP, no compression
+(v1). All integers big-endian.
+
+```text
+frame   := header body
+header  := magic u32 (0x434C5354) | version u8 (=1) | msg_type u8
+         | flags u16 (=0, reserved) | msg_id u64          -- 16 bytes
+blob16  := len u16 | bytes        blob32 := len u32 | bytes
+```
+
+| type | name | body | routed? |
+|---|---|---|---|
+| 1 | Hello | node_name blob16, boot_id bytes[16] | no (connection preamble) |
+| 2 | Ping | — | no |
+| 3 | Pong | — | no |
+| 4 | Ack | — | no (connection-local) |
+| 5 | Nack | reason u8, hint blob16 (believed owner node name, may be empty) | no (connection-local) |
+| 6 | Tell | from blob16, target blob16, payload blob32 | yes |
+| 7 | Ask | from blob16, target blob16, payload blob32 | yes |
+| 8 | Response | from blob16 (= the request's target), target blob16 (= the request's from), status u8, payload blob32 | yes |
+
+- **Routed frames** carry the `from` party and the target that placement
+  decides on; the receiver applies the ownership check + discard rule
+  (§ 7). **Response is a routed frame**, not a connection-local reply —
+  this is R-MSG-3's "reply to the sender's target id" made literal; the
+  alternative (respond on the inbound connection) was rejected because it
+  couples correctness to connection lifetime and breaks the symmetric
+  routing model.
+- Ask has **no separate reply_to field**: `from` *is* the reply
+  destination (R-MSG-3, R-ID-4). The send-side check
+  `view.owner(from) == self` makes every legal sender reachable for
+  replies with no special case.
+- `msg_id` is chosen by the requester of the exchange and echoed by Ack /
+  Nack / Response; pending-ask correlation is `(from target, msg_id)` —
+  the table lives on the node hosting the `from` id; requesters pick ids
+  uniquely per incarnation (atomic counter seeded from a boot random).
+- Nack reasons: `NotOwner`, `Busy`, `NotAccepted` (shutdown/malformed/
+  oversized/activation refused), `Unknown`. `NotOwner` and `Busy` are
+  retryable; `NotAccepted` is **not** (the app refused, not the
+  placement).
+- Caps (§ 12): `target` ≤ max-target, `payload` ≤ max-payload, total frame
+  ≤ max-frame; violations are `NotAccepted` Nacks or connection drops
+  before partial delivery (R-TRN-5).
+- Version mismatch (header): reply `NotAccepted`, drop the connection
+  (R-TRN-4). Unknown `msg_type`: `NotAccepted` Nack, connection kept.
+
+## 7. Routing and delivery
+
+**[proposed]** The sender owns placement intelligence; the receiver owns
+the discard rule (R-MSG-4/5). No hop counter, no receiver forwarding in
+v1 (open question Q2): rnkr-rs needed the hop-guarded HTTP proxy because
+its clients are external; here the sender *is* the library and can retry.
+
+**Send path** (`ask`/`tell`):
+
+1. `owner = view.owner(target)`; empty view → attempt fails immediately
+   (`Placement` error class), caller-visible.
+2. Ensure the peer connection (dial lazily with connect timeout); encode
+   frame; write to the peer's bounded outbound queue (R-MSG-8 backpressure
+   on our side too).
+3. Tell: await `Ack`; Ask: await `Response` **or** a connection-local
+   `Nack`. On `Nack(NotOwner)`/`Nack(Busy)`/timeout/connect-failure:
+   refresh the view (await the next poll or force one), recompute the
+   owner, retry — up to the attempt budget with the configured backoff.
+   `Nack(NotAccepted)` goes straight to the caller (no retry: an
+   app-level refusal plus deterministic placement makes elsewhere
+   pointless).
+4. Budget exhausted → explicit error (`PlacementExhausted`, `Unreachable`,
+   `Timeout`): never Ok-and-lost (R-MSG-4). Pre-flight:
+   `view.owner(from) != self` → `NotHosted`, no attempt made (R-ID-4).
+
+**Receive path** (routed frame):
+
+1. Hello must be first on a connection (§ 8); framed before that → drop.
+2. Ownership check: `view.owner(target) != self` → discard +
+   `Nack(NotOwner, hint=owner)` on the connection. A node MAY discard
+   without the Nack (R-MSG-5); Nacking is what makes retries converge
+   promptly and is the reference behavior.
+3. **Activation** (§ 9.1): target has a live mailbox → enqueue. Not live
+   → single-flight `factory.activate(target)` under the activation
+   timeout; concurrent messages for the same target queue in a bounded
+   pending slot (slot full, or the node over the live-target /
+   concurrent-activation caps → `Nack(Busy)`). Refused (`None`) or timed
+   out → `Nack(NotAccepted)`: the message is dropped, the app declined
+   it (R-PLC-11/12).
+4. **Acceptance**: for **Tell**, `Ack` after the message is queued to the
+   activated target's mailbox — success now means the application took
+   responsibility (R-MSG-4, R-PLC-12). Crash after that point is
+   durability, out of scope (§ 17).
+5. **Ask**: the target's result becomes a `Response` frame routed to the
+   request's `from` — i.e. the responder sends through the send path
+   (§ 7 send) with its own retry budget; the requester correlates by
+   `(from, msg_id)`. Handler error → `Response(status=Error,
+   payload=diagnostic bytes)`; handler panic → status Error (the task is
+   isolated; the target re-activates on the next message, § 9.1).
+6. **Response**: pending table lookup by `(target(=request's from),
+   msg_id)` — unknown/expired → discard quietly (late response, R-MSG-7;
+   duplicate response; a reply to a rescheduled ephemeral id lands here
+   too, R-PLC-10). Known → resolve the waiter's `oneshot`; first response
+   wins, later duplicates discarded (R-MSG-6).
+
+**Delivery semantics, stated exactly** (R-MSG-4/6):
+
+| property | v1 guarantee |
+|---|---|
+| who | a node that considers itself the owner (per *its* view) |
+| how many | ≥ 1 once the send reports success; duplicates possible under retries and split views (at-least-once) |
+| divergence | while views disagree, sends may NACK-loop until convergence; bounded attempts then error — the cluster's *eventual* single-owner agreement comes from the lease layer when the app enables it (§ 10) |
+| order | none (mailbox FIFO from enqueue onward; single writer per target, § 9.1) |
+| receiver crash after Ack | in-flight message lost (no durability; § 17) |
+| payload integrity | TCP + frame caps; no app-level checksum (v1) |
+
+## 8. Connections
+
+**[proposed]** One persistent connection per peer pair, dialed lazily by
+the side with traffic (either direction carries routed frames). Per
+connection: a reader task (decode → dispatch), a writer task draining a
+bounded queue (`mpsc`), reconnect with exponential backoff + jitter, idle
+`Ping`/`Pong` keepalive (interval ≤ poll interval). On view change the
+poll loop closes connections to departed members (§ 5 R-MEM-6).
+
+Handshake: first frame `Hello { node_name, boot_id }`. The receiver
+compares against its view's row for that name: match → serve; mismatch
+(newer boot id than the view — heartbeat in flight) → serve with a
+warning; stale boot id → **log and serve anyway by default** (rejecting
+could lock out a peer whose view is fresher than the store's; strict
+rejection is a config option, open question Q3). A name not in the view at
+all → connection refused.
+
+## 9. Node, client and the target-actor seam
+
+**[proposed]** Sketch (names final-ish; `async-trait` for object safety,
+matching the parent project's pattern):
+
+```rust
+#[async_trait]
+pub trait Factory: Send + Sync + 'static {
+    /// First message for a target this node owns but has not activated:
+    /// create or load it, or None to refuse (the message is dropped).
+    async fn activate(&self, target: TargetId) -> Option<Arc<dyn Target>>;
+}
+
+#[async_trait]
+pub trait Target: Send + Sync + 'static {
+    async fn tell(self: Arc<Self>, ctx: MsgCtx, payload: Vec<u8>);
+    /// Err payload = diagnostic bytes carried in Response(status=Error).
+    async fn ask(self: Arc<Self>, ctx: MsgCtx, payload: Vec<u8>) -> Result<Vec<u8>, Vec<u8>>;
+}
+
+pub struct MsgCtx {
+    pub from: Option<TargetId>,  // the sending party's target id
+    pub msg_id: u64,
+    pub epoch: Option<Epoch>,    // set while the target is lease-held (§ 10)
+}
+
+pub struct ClusterNode; // builder: identity, advertise_addr, store,
+                        // factory, config → .start() -> Arc<ClusterNode>
+impl ClusterNode {
+    pub fn client(&self) -> Arc<Client>;       // the initialized client (R-ID-3)
+    /// Ephemeral reply id hashing here (§ 3.1); RAII handle — dropping
+    /// it unregisters.
+    pub async fn allocate(&self) -> Result<EphemeralTarget>;
+    pub async fn shutdown(&self);
+}
+pub struct EphemeralTarget { pub id: TargetId /* .. private guard */ }
+
+impl Client {
+    pub async fn tell(&self, from: &TargetId, target: TargetId, payload: Vec<u8>) -> Result<()>;
+    pub async fn ask(&self, from: &TargetId, target: TargetId, payload: Vec<u8>) -> Result<Vec<u8>>;
+    /// Sugar: allocate internally, ask, drop the handle.
+    pub async fn ask_anon(&self, target: TargetId, payload: Vec<u8>) -> Result<Vec<u8>>;
+}
+```
+
+The client is only obtainable from a running node (initialization with
+id + boot id **is** the capability, R-ID-3). `from` must be a target this
+node hosts — a domain id the view places here, or an `EphemeralTarget`
+(valid by construction); anything else fails with `NotHosted` before any
+network attempt (R-ID-4). Per-call ask timeout: builder sugar on the
+client (`ask_with(target, payload).timeout(d)`); it must cover a cold
+activation (§ 12). `MsgCtx.from` is routing metadata, **not
+authenticated** under v1 plaintext (§ 8, Q5).
+
+### 9.1 Activation and per-target actors
+
+**[proposed]** Each node keeps a live-target registry: `target bytes →
+mailbox` (bounded `mpsc` + one handler task).
+
+- **First message** for an owned, not-live target → single-flight
+  activation: one `factory.activate(target)` call under the activation
+  timeout; concurrent messages for the same target queue in a bounded
+  pending slot (full → Nack `Busy`). Success: the mailbox task starts and
+  the queued messages drain FIFO.
+- **Refusal** (`None`), activation timeout, or the node caps (max live
+  targets, max concurrent activations) → drop with non-retryable
+  `NotAccepted`, or `Busy` (R-PLC-12, § 7).
+- **Single writer per target** (R-MSG-11): exactly one task processes a
+  live target's mailbox — the rnkr-rs single-owner-task invariant
+  (parent ADR-0004) arrives as a library property. Not an ordering
+  guarantee across the network (R-MSG-10).
+- **Halt-unload**: a panic, or lease loss under `Ownership::Exclusive`
+  (§ 10), stops the task and removes the registry entry; the next
+  message re-activates (apps that persist recover through the factory's
+  load path).
+- The factory sees **all** owned target bytes — including foreign-shaped
+  ids (stale ephemeral, spoofed) — and must refuse what it must not
+  create (§ 3.1).
+
+**Relationship to actor frameworks.** The seam is a virtual-actor model:
+HRW placement ≈ Akka Cluster Sharding's shard allocation, activation ≈
+entity spawn, per-target mailbox ≈ actor mailbox, halt-unload ≈
+supervision, ephemeral allocation ≈ spawning a locally addressable
+actor. The **model is adopted; the actix dependency is not** (open
+question Q7): `actix-rt` would impose a `System` runtime on embedding
+apps, actix's remote-actor envelopes (rkyv ser/de) collide with the
+hand-rolled wire codec and the no-serde constraint, and rnkr-rs already
+runs hand-rolled single-owner tasks per leaderboard — the same shape,
+proven. Wire protocol and placement are independent of this choice.
+
+## 10. Leases and exclusive ownership
+
+**[verified-in-rnkr]** The lease store mechanics (§ 5).
+**[proposed]** Policy knob on the node/handler
+(REQ R-LSE-6):
+
+- `Ownership::View` (default): accept every target the view places here.
+  At-least-once, split-view duplicates possible.
+- `Ownership::Exclusive`: before accepting the first message for a target,
+  acquire its lease; accept only while held; renewal rides the poll loop
+  (batched, like rnkr-rs); on loss **halt + unload** (registry entry
+  removed, § 9.1; subsequent messages re-activate through the lease gate
+  and `Nack(NotAccepted)` while it is not held) until re-acquired. The
+  granted `Epoch` is surfaced to the target (`MsgCtx.epoch`) so apps can
+  stamp their own durable state — this is exactly rnkr-rs's WAL fencing,
+  generalized.
+- **Ephemeral targets are excluded from the lease path** (R-PLC-10):
+  `Ownership::Exclusive` governs domain targets only; allocated ids are
+  never written to the lease table. Their placement bound is the HRW
+  subset guarantee plus the accepted discard-on-move limitation —
+  exclusion semantics would require coordination these ids deliberately
+  avoid.
+
+The poll loop's view-change behavior mirrors rnkr-rs
+`ClusterLocator::apply_view`: swap the view on content-hash change,
+unload-and-release targets that moved away.
+
+## 11. Node lifecycle
+
+**[verified-in-rnkr]** Poll loop ported from `ClusterLocator`: start =
+first heartbeat + first view fetch (placeable before serving) + spawn
+loop (allocation is on demand, § 3.1 — no boot-time home search); per
+tick: heartbeat, members poll, apply view on hash change (unload/release
+moved-away targets, close departed peers),
+due batch lease renew (lost → halt). The loop checks the stop flag at the
+*top* of each iteration, not only via `watch::changed()` (the rnkr-rs
+hung-test lesson).
+
+**[proposed]** `shutdown()` = stop loop → stop accepting (Nack
+`NotAccepted`) → drain or NACK inbound queue → `release_all` → `leave` →
+close peer connections → drop pending asks with `Shutdown`.
+
+## 12. Configuration
+
+One plain `Config` struct, defaults as the table in REQUIREMENTS § 12; the
+library imposes no config format (the parent project layers TOML/env/CLI at
+its binary boundary). Validation at construction: TTLs > 0, lease TTL ≥
+renew interval, poll interval ≤ membership TTL (heartbeats must outrun
+expiry), activation timeout > 0, per-target mailbox capacity > 0, ask
+timeout ≥ activation timeout (a cold activation must be able to finish
+inside a default ask).
+
+## 13. Errors
+
+**[proposed]**
+
+```text
+enum Error {
+  Store(String),        // coordination store failed
+  NoView,               // no live member set yet (or store unreachable)
+  Unreachable(String),  // peer connect/write failed
+  PlacementExhausted,   // retries used up; view never agreed on a reachable owner
+  Timeout,              // ask: response deadline; tell: ack deadline
+  Busy,                 // mailbox / pending slot full after retries
+  NotAccepted,          // receiver's app refused (shutdown, malformed,
+                        // version, size, activation returned None)
+  NotHosted,            // `from` target not placed on this node (R-ID-4)
+  AllocExhausted,       // ephemeral allocation probe cap hit (§ 3.1)
+  TooLong { field, len },// target/payload over the configured cap
+  Shutdown,             // node is shutting down
+}
+```
+
+Library-internal retries absorb transient Nacks; the enum above is what
+callers see.
+
+## 14. Postgres coordination store
+
+**[verified-in-rnkr, schema generalized]** Ported from
+`rnkr-cluster/src/postgres_store.rs` + the `postgres.cluster` catalog in
+`query/queries.toml`. One type implements both traits over one deadpool
+pool; DDL auto-creates (`CREATE SCHEMA IF NOT EXISTS`, tables
+`IF NOT EXISTS`).
+
+```text
+members(node_id text PRIMARY KEY, boot_id text NOT NULL,
+        address text NOT NULL, expires_at timestamptz NOT NULL)
+
+leases(target bytea PRIMARY KEY,          -- the general target blob
+       node_id text NOT NULL, boot_id text NOT NULL,
+       epoch bigint NOT NULL, expires_at timestamptz NOT NULL)
+```
+
+Statements (from rnkr-rs, verified live on PostgreSQL 19 2026-12-16/17 —
+the only textual change is `target` as `bytea` instead of `board_key
+text`):
+
+- `heartbeat`: upsert on name, replacing boot id (incarnation takeover).
+- `members_select`: `WHERE expires_at > now() ORDER BY node_id`.
+- `leave`: `DELETE … WHERE node_id = $1 AND boot_id = $2` (boot-guarded).
+- `acquire`: single `INSERT … ON CONFLICT (target) DO UPDATE … WHERE
+  expired OR holder-pair … RETURNING epoch` (epoch bumps only on holder
+  change).
+- `renew`: batched `UPDATE … WHERE holder-pair AND target = ANY($n)
+  RETURNING target` (returned = still held).
+- `release`/`release_all`: `UPDATE … SET expires_at = now()` — expire,
+  keep the row (epoch monotonicity).
+- TTL params: `$n::bigint * interval '1 millisecond'` (a bare `$n` infers
+  `numeric` and breaks tokio-postgres `i64` serialization — the rnkr-rs
+  lesson).
+- SQL lives in the workspace-root catalog `query/queries.toml`
+  (`[postgres.cluster]`, `statements` + `ddl`), embedded via `include_str!`
+  and rendered at connect (the parent project's catalog convention).
+
+## 15. Crate layout
+
+```text
+clustard/
+  Cargo.toml            # single crate; features: postgres (default), test-util
+  query/queries.toml    # SQL catalog (postgres.cluster)
+  src/
+    lib.rs              # re-exports, crate docs
+    identity.rs         # NodeIdentity
+    target.rs           # TargetId
+    view.rs             # ClusterView, HRW score, content hash (+ golden tests)
+    store.rs            # traits, Member, Epoch, Error
+    store_stub.rs       # single-node stub pair
+    store_memory.rs     # test-util in-process store pair
+    store_postgres.rs   # PostgresStore (feature postgres)
+    proto.rs            # frame codec, caps
+    transport.rs        # peer conns: reader/writer tasks, dial, handshake
+    node.rs             # ClusterNode: poll loop, shutdown
+    registry.rs         # live-target actors, activation single-flight, ephemeral registry
+    client.rs           # Client: ask/tell, pending table, retries
+    config.rs           # Config + validation
+    error.rs
+  tests/                # integration: view golden, codec, 3-node fabric (memory store)
+```
+
+Dependencies (resolve with `cargo add`, hoist to `[workspace.dependencies]`
+if it becomes a workspace): `tokio`, `async-trait`, `twox-hash`, `uuid`
+(v4), `tracing`, `thiserror`; postgres feature: `deadpool-postgres`,
+`tokio-postgres` + `tokio-postgres-rustls`/rustls with the **ring**
+provider (parent ADR-0007); dev: `rand` (seeded `SmallRng`), `clap` for
+example CLIs. No serde (R-CMP / ADR-0003 spirit).
+
+## 16. Adoption by rnkr-rs (later, non-goal for v1 code)
+
+Mapping a rnkr-rs board to a clustard target:
+`TargetId = len_be32(partition) ‖ partition ‖ len_be32(id) ‖ id` — a
+stable, reversible byte framing, distinguishable from the ephemeral id
+shape so `activate` can refuse foreign ids (§ 3.1).
+
+**Request flow** (owner-described 2026-12-22):
+
+1. The REST handler receives a request for a leaderboard → builds the
+   `TargetId`, serializes the `Command` to payload bytes (serde stays at
+   the rnkr-rs boundary, ADR-0003).
+2. `let reply = node.allocate()?;` then `client.ask(&reply.id,
+   board_target, cmd_bytes).await` — one logical round trip:
+   `ask(→leaderboardId, <command payload>, ←<ephemeral_sender_id>)`.
+3. Receiving host: the view places the board here; not live →
+   `factory.activate(board_target)` loads the `PersistentLeaderboard`
+   (WAL replay from postgres) or creates a new empty one; the target
+   actor *is* the existing single-owner task.
+4. The command is deserialized and applied; the result becomes a
+   `Response` routed back to `reply.id`; the waiter resolves; the REST
+   handler answers; the ephemeral handle drops (RAII).
+5. `ClusterLocator`'s lazy open + the hop-guarded proxy retire in favor
+   of placement + activation + NACK retry. Lease epochs under
+   `Ownership::Exclusive` feed the WAL fencing stamping (§ 10).
+
+| rnkr-rs today | clustard |
+|---|---|
+| `LeaderLocator` lookup + lazy `PersistentLeaderboard` open | `view.owner` + `Factory::activate` (§ 9.1) |
+| single-owner task + mpsc per board | `Target` actor with bounded mailbox (§ 9.1) |
+| hop-guarded HTTP proxy (frontend) | ask/tell NACK + sender retry (§ 7) |
+| `PostgresLeaseStore` epoch → WAL fencing | `Ownership::Exclusive` → `MsgCtx.epoch` (§ 10) |
+| `(partition, id)` board key | domain-framed `TargetId` (above) |
+
+Consequences:
+
+- clustard pins seed `0x434C5354`; rnkr-rs pins `0x524E4B52` — adoption
+  reshuffles board placement **once** (coordinated rollout, R-CMP-3).
+- REST ask timeouts must exceed the worst cold activation (WAL load)
+  time; an ephemeral id rescheduled mid-ask times out and the HTTP
+  request fails retryably — the same posture as today's
+  `503 + Retry-After`.
+- rnkr-rs Stage 3 (Cassandra stores) lands in clustard as a
+  `CassandraStore` implementing the same trait pair (row TTL + LWT CAS)
+  rather than in rnkr-rs.
+
+## 17. Deferred / future
+
+- Durability: store-and-forward or app-level WAL acks (clustard stays
+  routing-only; the app decides).
+- Durable reply delivery for ephemeral targets (AMQP/RabbitMQ-style
+  queues or store-and-forward) to remove the reschedule-discard
+  limitation — owner note 2026-12-22: explicitly not for the initial
+  stages (R-PLC-10).
+- Passivation: idle eviction of live targets with an app unload callback
+  (the Akka passivate analogue).
+- Ordering per target (sequence numbers + app-side buffering).
+- Fan-out tell mode (Q1); receiver forwarding (Q2).
+- Non-member clients via a member-proxy shim (Q4).
+- TLS on the peer transport (rustls/ring when it lands; Q5).
+- Cassandra store (Stage 4+; rnkr-rs Stage 3 migrates here).
+- Gossip membership as an alternate `MembershipStore` implementation
+  (the trait seam already allows it; ADR-0001 keeps it second-best).
+- QUIC / stream multiplexed transport.
+
+## 18. Implementation stages
+
+1. **Stage 1 — coordination core**: `identity`, `target`, `view` (+golden
+   vectors), store traits + `StubStore` + `MemoryStore`, node poll loop
+   (no transport), `Config`. Unit tests green.
+2. **Stage 2 — fabric**: `proto` (+round-trip/corruption tests),
+   `transport`, `client` (ask/tell + ephemeral allocation), factory/
+   activation + per-target dispatch (`registry`); 3-node in-process
+   integration suite on loopback TCP. This is the differentiating layer;
+   it lands fully CI-testable with `MemoryStore`.
+3. **Stage 3 — Postgres store**: `store_postgres` + `query/queries.toml`
+   catalog, live suite `CLUSTARD_POSTGRES_TEST=1` (CAS/expiry/epoch
+   semantics + 3-node e2e against compose PG 19).
+4. **Stage 4 — exclusive ownership + hardening**: `Ownership::Exclusive`,
+   `MsgCtx.epoch`, lease-loss halt path, metrics/observability pass,
+   rnkr-rs adoption spike behind a feature branch.
+
+## 19. References
+
+- Parent ADR: `../../rnkr-rs/docs/adr/0001-cluster-architecture.md`
+  (D1/D2-c/D4 + refinements, Q1–Q5).
+- Port sources: `../../rnkr-rs/rnkr-cluster/src/`
+  (`identity.rs`, `store.rs`, `stub.rs`, `view.rs`, `locator.rs`,
+  `postgres_store.rs`), `../../rnkr-rs/query/queries.toml`
+  (`postgres.cluster`), `../../rnkr-rs/rnkr-frontend/src/proxy.rs`
+  (the hop-guard pattern being replaced).
+- Verified-semantics record: `../../rnkr-rs/DESIGN.md` § "rnkr-cluster —
+  Cluster membership & leases".
+- Requirements: `docs/REQUIREMENTS.md`.

@@ -1,0 +1,176 @@
+# AGENTS.md — clustard handover notes
+
+General-purpose clustering library: membership + rendezvous (HRW) placement
++ store-backed leases, extracted and generalized from `../rnkr-rs`
+(`rnkr-cluster`, Stages 1–2), with a new generic **ask/tell** binary message
+layer on top. `docs/DESIGN.md` is the canonical record of semantics — read
+it before coding and treat it as the source of truth over your own
+inference; `docs/REQUIREMENTS.md` holds the requirement ids (R-…). Parent
+decision: `../rnkr-rs/docs/adr/0001-cluster-architecture.md` (Accepted,
+Q1–Q5 resolved).
+
+This file keeps **current state and constraints only**. Per-session history
+goes to the git log.
+
+## Status (as of 2026-12-22)
+
+- Fresh cargo scaffold: single crate `clustard` v0.1.0, edition 2024,
+  placeholder `src/lib.rs`. **Docs only — no implementation yet.**
+- The design's two halves: Layer 1 (coordination core) is a **port** of
+  verified rnkr-rs code (Stage 1–2, its tests green 2026-12-17); Layer 2
+  (ask/tell fabric) is **proposed**, unverified until its tests exist —
+  DESIGN.md marks every section `[verified-in-rnkr]` vs `[proposed]`.
+- Open questions Q1–Q7 in REQUIREMENTS § 15 await owner answers
+  (fan-out mode, receiver forwarding, handshake strictness, non-member
+  clients, TLS timing, ephemeral move-out ergonomics, actix dependency
+  vs hand-rolled actor model).
+
+## Settled decisions — do not re-litigate
+
+Inherited from rnkr-rs ADR-0001 (all owner-resolved there):
+
+- Membership = **DB table + store-side TTL**, not gossip, not K8s-native.
+  Liveness is time, not a version; all expiry math on the **store's
+  clock** — node clocks never enter the protocol.
+- View identity = locally computed **content hash** of the sorted live
+  rows; **no stored generation** (TTL expiry changes the set without
+  writes).
+- Identity tokens: **name** for placement (restart-stable, StatefulSet
+  `POD_NAME`), **boot id** (UUIDv4 per process start, never persisted,
+  equality-only) for incarnation, **lease epoch** (i64, CAS-bumped only on
+  holder change) as the only ordered token. Holder identity = the
+  `(name, boot_id)` pair.
+- Leases: **single-statement CAS acquire** (check-then-set races), batched
+  renew (returned set = still held), release **expires and keeps the row**
+  (epoch lineage stays monotonic; deletion would restart epochs at 1).
+- Placement = **rendezvous/HRW** `argmax hash(member_name ‖ target)`; the
+  hash is xxHash64 with an **explicit fixed seed** over length-prefixed
+  fields, pinned by golden vectors — changing seed/framing is a
+  coordinated-rollout event, never silent. clustard pins seed
+  `0x434C5354` ("CLST").
+- Coordination persistence = **two traits** (`MembershipStore`,
+  `LeaseStore`), one implementation type per backend implementing both;
+  single-node runs the same code path via a stub store (members = self,
+  epoch-1 grants).
+- Cluster mode implies a shared DB; a single replica may use the stub.
+- Identity inputs stay **injectable** (node name via config/env — K8s
+  supplies `POD_NAME` via the downward API; advertise address configurable).
+
+New in clustard (owner brief 2026-12-21 + target-party/activation
+clarifications 2026-12-22, mechanics in DESIGN.md):
+
+- **The parties of messaging are target ids, not nodes**: messages flow
+  `from`→`target` as arbitrary binary blobs (the sharding hash input);
+  nodes are hosts and routers only. Ask/tell over a **framed binary TCP
+  protocol**; ask's reply destination **is the sender's own target id**,
+  routed by ordinary placement (HRW subset property covers reply routing
+  under churn). A node may send only as a target its view places on it.
+- **Ephemeral allocation**: apps explicitly request a target id guaranteed
+  to hash to their node — pure placement computation (no store write; id
+  embeds name+boot_id+nonce; RAII handle). Ephemeral ids are **never
+  leased** (owner ruling 2026-12-22): a reconfiguration that moves one
+  discards its return traffic — accepted limitation; AMQP/RabbitMQ-style
+  durable replies are the recorded future remedy, explicitly not for the
+  initial stages.
+- **Activation**: a message for an owned, not-live target triggers the
+  app's create-or-refuse callback (load-or-create state keyed by the
+  target id — rnkr-rs: load the leaderboard, or create it) **before**
+  acceptance; single-flight per target; Tell Ack only after activation;
+  refusal = non-retryable `NotAccepted`.
+- Live targets are **single-writer actors** (bounded mailbox per target) —
+  the rnkr-rs single-owner-task invariant generalized; the virtual-actor
+  model is adopted **without** an actix dependency (hand-rolled tokio
+  tasks; Q7 records the choice).
+- Delivery to **at least one node** (never Ok-and-lost); a non-owner
+  receiver **may discard immediately** (reference behavior: NACK + hint);
+  sender-side bounded retries with view refresh replace rnkr's hop-guarded
+  HTTP proxy. At-least-once, dedup of ask responses by the requester; no
+  ordering (per-target single writer is a concurrency property, not
+  ordering); durability stays application-level.
+- No serde in the crate (ADR-0003 spirit); no HTTP; no rnkr-rs dependency;
+  no actix dependency.
+
+## Milestones (execution stages, DESIGN § 18)
+
+1. Coordination core port: identity, target, view + golden vectors, store
+   traits, stub + memory stores, poll loop, config.
+2. Fabric: proto, transport, client ask/tell + ephemeral allocation,
+   factory/activation + per-target dispatch; 3-node in-process
+   integration suite on loopback TCP (MemoryStore).
+3. Postgres store + SQL catalog, live suite against compose PG 19.
+4. Exclusive-ownership lease policy (`MsgCtx.epoch`), hardening, rnkr-rs
+   adoption spike.
+
+## Conventions (owner rules)
+
+- **The agent never `git commit`/`git push`/`rm`** (`git rm` asks); leave
+  work uncommitted and report it instead of retrying blocked commands.
+- DESIGN.md is canonical; update it as semantics get verified and note
+  deviations explicitly (mark what became `[verified]` and how).
+- Dependency versions: resolve with `cargo add` (never hand-guess); hoist
+  to `[workspace.dependencies]` if the crate grows into a workspace.
+- SemVer on `[package].version`; **0.x unstable** (parent owner ruling
+  2026-12-16): breaking changes to user-visible surfaces — the wire
+  protocol, the hash seed/framing, public traits, config tunables — bump
+  **MINOR**, not MAJOR. The agent performs bumps when its work changes
+  user-visible behavior and reports old → new + justification; the owner
+  commits.
+- Rust edition 2024, stable toolchain.
+- SQL statements live in the catalog `query/queries.toml` (section
+  `postgres.cluster`), embedded with `include_str!` and rendered at
+  connect; no statement literals in store code.
+- Binary codec is hand-rolled (DESIGN § 6); no serde, ever, in this crate.
+- Randomness in tests/benches: `rand` dev-dependency with deterministic
+  `SmallRng::seed_from_u64(seed)` + unbiased helpers
+  (`SliceRandom::shuffle`, `RngExt::random_range`) — no hand-rolled PRNGs,
+  no `%`-modulo (biased). CLI parsing in examples: `clap` (derive), not
+  hand-rolled argv loops.
+- Quality gates: `cargo test`, `cargo clippy --all-targets`,
+  `cargo fmt --check`, `RUSTDOCFLAGS=-D warnings cargo doc`. Live suites
+  env-gated: `CLUSTARD_POSTGRES_TEST=1` (port via env, default 15432).
+- Throwaway scripts/temp files go in `target/claude/workspace/<YYYYMMDD_hhmmss_iii>/`,
+  not `/tmp`.
+- Web search: built-in `websearch` tool (exa) first; fall back to the
+  `brave` MCP tools only on failure (ask before switching for quality).
+
+## Network & environment
+
+- **Dev Postgres**: the rnkr-rs docker-compose instance — `postgres:19`
+  (ADR-0008), host-mapped `127.0.0.1:15432`, db/user/pass `rnkr`, volume
+  `rnkr-rs_rnkr-postgres`. Reuse it (fresh schema per test run; clustard
+  auto-creates its own schema); don't assume the volume's rnkr board data
+  — cluster data there is expendable (owner-confirmed 2026-12-16).
+- **framebox** (deployment target, GitOps via `../iac` — Argo CD
+  auto-sync + prune + selfHeal, every change through a git commit): k3s
+  single node; registry `framebox:5000` (plain HTTP); CloudNativePG
+  operator 1.31.0, operand `ghcr.io/cloudnative-pg/postgresql:19.0-system-trixie`;
+  CNPG `<cluster>-app` secret keys (`user`/`password`/`host`/`port`/
+  `dbname`), services `<cluster>-rw|-r|-ro`; BestEffort pods forbidden on
+  the node (explicit `resources.requests`).
+- Node identity on k8s: StatefulSet `POD_NAME` via the downward API;
+  advertise address = pod IP:port. Multi-process-on-one-host
+  (`127.0.0.1:7901`, `:7902`, …) is a supported test scenario.
+- Peer transport v1 is **plaintext TCP inside the trusted network**
+  (pod-network posture; the edge owns TLS). When TLS lands: rustls with
+  the explicit **ring** provider (parent ADR-0007; scheduled revisit
+  February 2027). No plaintext fallback under `require` semantics
+  (parent ADR-0006 convention).
+- PostgreSQL **19** everywhere (compose/tests/CNPG operand).
+- Dev-env MCP: codegraph (indexes rnkr-rs — useful when reading the port
+  sources) and context7 (global).
+
+## References
+
+- Port sources (read-only): `../rnkr-rs/rnkr-cluster/src/`
+  (`identity.rs`, `store.rs`, `stub.rs`, `view.rs`, `locator.rs`,
+  `postgres_store.rs`), `../rnkr-rs/query/queries.toml`
+  (`postgres.cluster` section), `../rnkr-rs/rnkr-frontend/src/proxy.rs`
+  (the hop-guarded proxy this library's message layer replaces).
+- `../rnkr-rs/docs/adr/0001-cluster-architecture.md` — parent ADR;
+  `../rnkr-rs/DESIGN.md` § "rnkr-cluster — Cluster membership & leases" —
+  the verified behavior being ported;
+  `../rnkr-rs/docs/plans/2026-12-16-clustering-execution-plan.md` — the
+  staged plan the parent followed (Stages 1–2 done there; Stage 3
+  Cassandra becomes clustard's problem, DESIGN § 16).
+- `../rnkr-rs/AGENTS.md` — the parent project's full handover (its
+  leaderboard/engine/WAL content is deliberately absent here).
