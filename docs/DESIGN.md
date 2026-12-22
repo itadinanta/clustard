@@ -32,8 +32,10 @@ ephemeral ids apps allocate on it, and every message is a target→target
 exchange (`from`, `target`, payload). In rnkr-rs terms the parties are
 `[partition+leaderboard_id]` values.
 
-No rnkr-rs dependency; no serde in the crate (ADR-0003 spirit); actix/HTTP
-nowhere. rnkr-rs may later adopt clustard for `rnkr-cluster` (§ 16).
+No rnkr-rs dependency; no serde in the crate (ADR-0003 spirit); no actix;
+no HTTP **in v1** — the fabric codec stays carrier-agnostic so raw-HTTP /
+WebSocket carriers and mTLS remain open future options (§ 6, § 8, § 17;
+R-TRN-6/7, Q8). rnkr-rs may later adopt clustard for `rnkr-cluster` (§ 16).
 
 ## 2. Identity and hosting
 
@@ -181,8 +183,19 @@ trait LeaseStore { try_acquire(target, me, ttl) -> Option<Epoch>;
 
 ## 6. Wire protocol
 
-**[proposed]** Framed binary over TCP. No serde, no HTTP, no compression
-(v1). All integers big-endian.
+**[proposed]** Framed binary over TCP (v1's carrier). No serde, no
+compression, no HTTP in v1. All integers big-endian.
+
+**Carrier-agnostic codec** (R-TRN-6): the frame grammar below is defined
+over an abstract duplex byte stream, not over a socket type. The split is
+already visible in the type table: the preamble (`Hello`) and the
+connection-local frames (`Ack`/`Nack`) map onto a carrier's own
+connection or request/response mechanics, while the routed frames
+(`Tell`/`Ask`/`Response`) are self-contained. A **raw-HTTP** carrier
+(one frame exchange per request/response — not REST) or a **WebSocket**
+binary-frame tunnel (owner note 2026-12-22, Q8) can therefore reuse this
+codec unchanged; carrier headers stay reserved for out-of-band metadata
+(authentication, tracing) and are never placement or identity inputs.
 
 ```text
 frame   := header body
@@ -309,6 +322,14 @@ warning; stale boot id → **log and serve anyway by default** (rejecting
 could lock out a peer whose view is fresher than the store's; strict
 rejection is a config option, open question Q3). A name not in the view at
 all → connection refused.
+
+**Establishment seam** (R-TRN-6/7): dial/accept is the boundary between
+"obtain a byte stream to/from peer X" and everything above it (reader /
+writer tasks, handshake, dispatch). v1 implements it with a plain
+`TcpStream`; the seam keeps **TLS/mTLS** (rustls/ring, Q5 — a certificate
+naming the node name cross-checked against the membership row, never
+replacing the `Hello` handshake) and alternative carriers (WebSocket
+tunnel, raw HTTP, Q8) open without touching delivery semantics.
 
 ## 9. Node, client and the target-actor seam
 
@@ -530,7 +551,7 @@ clustard/
     store_memory.rs     # test-util in-process store pair
     store_postgres.rs   # PostgresStore (feature postgres)
     proto.rs            # frame codec, caps
-    transport.rs        # peer conns: reader/writer tasks, dial, handshake
+    transport.rs        # peer conns: reader/writer tasks, dial (establishment seam), handshake
     node.rs             # ClusterNode: poll loop, shutdown
     registry.rs         # live-target actors, activation single-flight, ephemeral registry
     client.rs           # Client: ask/tell, pending table, retries
@@ -605,7 +626,13 @@ Consequences:
 - Ordering per target (sequence numbers + app-side buffering).
 - Fan-out tell mode (Q1); receiver forwarding (Q2).
 - Non-member clients via a member-proxy shim (Q4).
-- TLS on the peer transport (rustls/ring when it lands; Q5).
+- TLS / mTLS on the peer transport (rustls/ring when it lands; Q5,
+  R-TRN-7 — the § 8 establishment seam keeps both the raw-TCP variant and
+  the HTTPS-based-carrier variant open).
+- Alternative carriers: raw HTTP (one frame exchange per request/
+  response, not REST) and WebSocket tunneling — custom headers for
+  out-of-band communication and authentication (owner note 2026-12-22;
+  R-TRN-6, Q8 — the § 6 codec is carrier-agnostic by design).
 - Cassandra store (Stage 4+; rnkr-rs Stage 3 migrates here).
 - Gossip membership as an alternate `MembershipStore` implementation
   (the trait seam already allows it; ADR-0001 keeps it second-best).

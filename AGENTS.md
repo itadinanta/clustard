@@ -20,10 +20,11 @@ goes to the git log.
   verified rnkr-rs code (Stage 1–2, its tests green 2026-12-17); Layer 2
   (ask/tell fabric) is **proposed**, unverified until its tests exist —
   DESIGN.md marks every section `[verified-in-rnkr]` vs `[proposed]`.
-- Open questions Q1–Q7 in REQUIREMENTS § 15 await owner answers
+- Open questions Q1–Q8 in REQUIREMENTS § 15 await owner answers
   (fan-out mode, receiver forwarding, handshake strictness, non-member
   clients, TLS timing, ephemeral move-out ergonomics, actix dependency
-  vs hand-rolled actor model).
+  vs hand-rolled actor model, alternative transport carriers — raw
+  HTTP/WebSocket).
 
 ## Settled decisions — do not re-litigate
 
@@ -87,8 +88,11 @@ clarifications 2026-12-22, mechanics in DESIGN.md):
   HTTP proxy. At-least-once, dedup of ask responses by the requester; no
   ordering (per-target single writer is a concurrency property, not
   ordering); durability stays application-level.
-- No serde in the crate (ADR-0003 spirit); no HTTP; no rnkr-rs dependency;
-  no actix dependency.
+- No serde in the crate (ADR-0003 spirit); no HTTP **in v1**; no rnkr-rs
+  dependency; no actix dependency. The framed codec is carrier-agnostic:
+  raw HTTP (not REST) and WebSocket carriers, and later mTLS over TCP or
+  an HTTPS-based carrier, are recorded options the design must not
+  preclude — not v1 scope (owner note 2026-12-22; R-TRN-6/7, Q8).
 
 ## Milestones (execution stages, DESIGN § 18)
 

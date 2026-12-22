@@ -23,8 +23,9 @@ host **activates** the target — creating or loading it through an
 application callback — or drops the message (R-PLC-11).
 
 The library must stay app-agnostic: no persistence of message payloads, no
-domain types, no HTTP. rnkr-rs is the reference adopter, not the design
-center.
+domain types, no HTTP application surface (HTTP/WebSocket as *peer
+transport carriers* is a separate, recorded option — R-TRN-6, Q8).
+rnkr-rs is the reference adopter, not the design center.
 
 ## 2. Scope and non-goals (v1)
 
@@ -46,7 +47,8 @@ Not goals in v1 (each gets re-evaluation, § 15):
   reliability (AMQP/RabbitMQ-style durable replies) is a recorded future
   direction, explicitly not for the initial stages.
 - No TLS / authentication between peers (trusted-network assumption; the
-  rnkr-rs pod-network posture).
+  rnkr-rs pod-network posture). TLS/mTLS remains an option the design
+  must not preclude (R-TRN-7, Q5).
 - No gossip membership (SWIM/chitchat) — the DB-table model is inherited.
 - No lightweight non-member clients (a client that talks to the cluster
   without being a member with a routable reply identity).
@@ -243,8 +245,11 @@ Not goals in v1 (each gets re-evaluation, § 15):
 ## 9. Transport — R-TRN
 
 - **R-TRN-1 [new]** Peer transport is a **framed binary protocol over
-  TCP**: length-prefixed frames, a fixed header (magic, version, type,
-  message id), hand-rolled codec, no serde, no HTTP.
+  TCP** (v1's only carrier): length-prefixed frames, a fixed header
+  (magic, version, type, message id), hand-rolled codec, no serde, no
+  HTTP **in v1** — the codec itself stays carrier-agnostic so a raw-HTTP
+  or WebSocket carrier can be added later without touching frame
+  semantics (R-TRN-6; owner note 2026-12-22, open question Q8).
 - **R-TRN-2 [new]** One persistent connection per peer pair, dialed
   lazily, reconnected with backoff, closed when the peer leaves the view.
 - **R-TRN-3 [new]** A connection handshake identifies the peer
@@ -254,6 +259,20 @@ Not goals in v1 (each gets re-evaluation, § 15):
   versions are rejected at the frame level, never misinterpreted.
 - **R-TRN-5 [new]** Hard caps: target id, payload, and total frame size
   (config § 12); oversized frames are rejected without partial delivery.
+- **R-TRN-6 [new]** The framed codec is defined over an **abstract duplex
+  byte stream**; connection establishment (dial/accept) is kept separate
+  from frame semantics so alternative carriers remain open later: **raw
+  HTTP** (one frame exchange per request/response, not REST) and
+  **WebSocket** binary-frame tunneling (owner note 2026-12-22). Carrier
+  metadata (e.g. custom HTTP headers) carries out-of-band information —
+  authentication, tracing — only: it is never an input to placement,
+  delivery identity, or the wire frame itself.
+- **R-TRN-7 [new]** The design must not preclude **TLS or mTLS** over the
+  raw-TCP transport or an HTTPS-based carrier (not to be implemented in
+  v1). Securing the stream happens before the `Hello` handshake, which
+  stays the authoritative peer identification: a client certificate that
+  names the node may later be cross-checked against the membership row,
+  never substituted for the handshake.
 
 ## 10. Single-node mode — R-SNG
 
@@ -356,7 +375,9 @@ Not goals in v1 (each gets re-evaluation, § 15):
   proxy) and sending *from* a target id the sender does not host (reply
   routing requires ownership) — deferred to v2; confirm.
 - **Q5** TLS timing for the peer transport (rnkr-rs posture: edge owns
-  TLS; internal traffic plaintext on the pod network).
+  TLS; internal traffic plaintext on the pod network). mTLS over raw TCP
+  or an HTTPS-based carrier is a later option to keep open, not to be
+  implemented (R-TRN-7; owner note 2026-12-22).
 - **Q6** Ephemeral move-out ergonomics: signal + app re-allocates (design
   default), or library-side auto re-allocation/indirection?
 - **Q7** The target/activation/mailbox seam is a virtual-actor model
@@ -364,3 +385,11 @@ Not goals in v1 (each gets re-evaluation, § 15):
   hand-rolled per-target tokio tasks and adopt only the model (design
   default — runtime control, wire-codec control and the no-serde
   constraint are the reasons; DESIGN § 9.1)?
+- **Q8** Alternative transport carriers (owner note 2026-12-22): keep
+  framed TCP as v1's only carrier behind the carrier-agnostic codec
+  (R-TRN-6, design default), and schedule **raw HTTP** (one frame
+  exchange per request/response, not REST) and/or **WebSocket**
+  tunneling later for the custom-header niceties (out-of-band
+  communication, authentication)? If adopted, which header scheme binds
+  to node identity, and does mTLS ride in via the HTTPS carrier or the
+  raw-TCP TLS variant (Q5, R-TRN-7)?
