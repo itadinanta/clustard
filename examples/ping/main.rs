@@ -75,6 +75,13 @@ struct PingListener {
 
 #[async_trait::async_trait]
 impl Target for PingListener {
+    async fn tell(self: Arc<Self>, _ctx: MsgCtx, payload: Vec<u8>) {
+        // Tells have no reply path; the spec's reply-to-sender is the ask
+        // path, so a tell is counted and logged only.
+        let n = self.handled.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::debug!(listener = %self.name, handled = n, len = payload.len(), "tell");
+    }
+
     async fn ask(self: Arc<Self>, _ctx: MsgCtx, payload: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
         if payload == PING {
             let n = self.handled.fetch_add(1, Ordering::Relaxed) + 1;
@@ -84,13 +91,6 @@ impl Target for PingListener {
             let got = String::from_utf8_lossy(&payload);
             Err(format!("{}: expected ping, got {got:?}", self.name).into_bytes())
         }
-    }
-
-    async fn tell(self: Arc<Self>, _ctx: MsgCtx, payload: Vec<u8>) {
-        // Tells have no reply path; the spec's reply-to-sender is the ask
-        // path, so a tell is counted and logged only.
-        let n = self.handled.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::debug!(listener = %self.name, handled = n, len = payload.len(), "tell");
     }
 }
 
