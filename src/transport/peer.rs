@@ -86,7 +86,7 @@ impl Transport for TcpTransport {
     }
 }
 
-/// The single-node [`Transport`] carrier (examples/ping spike, R-SNG-2):
+/// The single-node [`Transport`] carrier (examples/benchmark spike, R-SNG-2):
 /// `dial` returns one end of a `tokio::io::duplex` pair and hands the
 /// other end to this transport's own accept queue, so a node dialing
 /// itself runs the **full** frame path — handshake, codec, bounded

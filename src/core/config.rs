@@ -59,6 +59,15 @@ pub struct Config {
     pub send_attempts: u32,
     /// View-refresh backoff between retry attempts.
     pub view_refresh_backoff: Duration,
+    /// Self-delivery bypass: when the view places a message's target on
+    /// this node, hand the envelope straight to the local registry
+    /// instead of encoding it and sending it over the node's own peer
+    /// connection. Acceptance semantics are identical (ack/refusal after
+    /// activation, `Busy` retryable); only the carrier differs. Default
+    /// `true`; set `false` for uniform wire routing of every message
+    /// (exercises the codec on self-addressed traffic — the behavior
+    /// DESIGN § 7 originally prescribed).
+    pub local_bypass: bool,
     /// How to treat boot-id-mismatched `Hello`s (Q3).
     pub handshake_policy: HandshakePolicy,
 
@@ -105,6 +114,7 @@ impl Default for Config {
             ask_timeout: Duration::from_secs(10),
             send_attempts: 3,
             view_refresh_backoff: Duration::from_millis(100),
+            local_bypass: true,
             handshake_policy: HandshakePolicy::default(),
             mailbox_capacity: 1024,
             max_concurrent_activations: 64,

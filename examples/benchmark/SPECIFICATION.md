@@ -1,9 +1,11 @@
 # ping — spike specification
 
-A clap CLI application that exercises clustard's **ask/tell fabric** end to
-end on a **single node**, to validate the design (canonical record:
-`docs/DESIGN.md`). This directory holds the spike: `main.rs` (the CLI),
-this file (what it must do) and `DESIGN.md` (how it maps onto clustard).
+A subcommand of the `benchmark` harness (`examples/benchmark`: `main.rs`
+holds the CLI root and tracing, `ping.rs` this spike) that exercises
+clustard's **ask/tell fabric** end to end on a **single node**, to
+validate the design (canonical record: `docs/DESIGN.md`). This directory
+holds the spike: this file (what it must do) and `DESIGN.md` (how it maps
+onto clustard).
 
 ## Goal
 
@@ -27,6 +29,8 @@ core promise of the library:
 | `-i`, `--interval <SECS>` | `1.0` | each sender pings at this interval |
 | `-k`, `--count <K>` | `10` | total pings sent across all senders before terminating |
 | `--timeout <SECS>` | `2.0` | per-ask pong deadline |
+| `--no-local-bypass` | off | deliver self-owned traffic over the node's own connection instead of the registry bypass (`Config::local_bypass = false`) — the uniform wire path measured in LATENCY.md |
+| `--backoff-ms <MS>`, `--queue-frames <N>`, `--attempts <N>` | library defaults | hidden measurement knobs: override `view_refresh_backoff` / `peer_queue_frames` / `send_attempts` at node init (the LATENCY.md suspect sweep) |
 | `-v` (repeatable) | — | clustard internal logging: none = `warn`, `-v` = `info`, `-vv` = `debug`, `-vvv` = `trace` (on stderr) |
 
 ## Behavior
@@ -100,8 +104,12 @@ deferred to the multi-node spike with it.
 
 ## Running
 
+`ping` is a subcommand of the `benchmark` harness (tracing and CLI
+wiring live in `main.rs`; the spike logic in `ping.rs`):
+
 ```console
-$ cargo run --example ping                       # 10 listeners, 1 named pinger (pinger0), 1 s, 10 pings
-$ cargo run --example ping -- -k 50 -i 0.1 -m 4 -n 8 --timeout 1 -vv
-$ cargo run --example ping -- --ephemeral -m 4   # ephemeral reply ids instead of pinger0..pinger3
+$ cargo run --example benchmark                    # error: subcommand required
+$ cargo run --example benchmark -- ping            # 10 listeners, 1 named pinger (pinger0), 1 s, 10 pings
+$ cargo run --example benchmark -- ping -k 50 -i 0.1 -m 4 -n 8 --timeout 1 -vv
+$ cargo run --example benchmark -- ping --ephemeral -m 4   # ephemeral reply ids instead of pinger0..pinger3
 ```

@@ -50,7 +50,7 @@ pub struct ClusterNodeBuilder {
     factory: Option<Arc<dyn Factory>>,
     config: Config,
     /// Serve the fabric on in-process duplex streams instead of binding
-    /// TCP (examples/ping spike, DESIGN § 8: the seam's single-node
+    /// TCP (examples/benchmark spike, DESIGN § 8: the seam's single-node
     /// carrier, R-SNG-2).
     loopback: bool,
 }
@@ -97,7 +97,7 @@ impl ClusterNodeBuilder {
 
     /// Serve the fabric over **in-process duplex streams** instead of a
     /// TCP listener (the `Transport` seam's single-node carrier:
-    /// examples/ping spike; frames run the full codec + handshake path
+    /// examples/benchmark spike; frames run the full codec + handshake path
     /// without sockets, and the node needs no listener, R-SNG-2). The
     /// default is TCP on the advertise address.
     pub fn loopback_transport(mut self) -> Self {
@@ -324,7 +324,7 @@ impl ClusterNode {
 /// Per tick: heartbeat → members poll → [`apply_view`] on content-hash
 /// change. Lease renewal under `Ownership::Exclusive` is Stage 4 (the
 /// registry does not track held leases yet; under `View` — the default —
-/// nothing is held); recorded deviation, examples/ping DESIGN.
+/// nothing is held); recorded deviation, examples/benchmark DESIGN.
 fn spawn_poll_loop(
     me: NodeIdentity,
     membership: Arc<dyn MembershipStore>,

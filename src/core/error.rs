@@ -26,7 +26,7 @@ pub enum Error {
     /// the response frame's `status=Error` payload). Distinct from
     /// [`Error::NotAccepted`] (delivery or activation refused before the
     /// handler ran): here the target accepted the message and its logic
-    /// failed. Added by the examples/ping spike, owner-approved
+    /// failed. Added by the examples/benchmark spike, owner-approved
     /// 2026-12-22 (DESIGN § 13). The string is the remote diagnostic —
     /// untrusted text from the peer.
     #[error("remote handler error: {0}")]

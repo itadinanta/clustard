@@ -1,5 +1,5 @@
-//! `ping` — single-node ask/tell spike for clustard (SPECIFICATION.md +
-//! DESIGN.md in this directory).
+//! `ping` — the `benchmark` harness's single-node ask/tell spike
+//! (SPECIFICATION.md + DESIGN.md in this directory).
 //!
 //! N named ping listeners (`ping0`..`ping{N-1}`) answer `"ping"` asks with
 //! `"pong"`; M pingers ping a random listener per tick and log the
@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use clap::Parser;
+use clap::Args;
 use clustard::{
     ClusterNode, Config, EphemeralTarget, Factory, LeaseStore, MembershipStore, MsgCtx,
     NodeIdentity, StubStore, Target, TargetId,
@@ -57,12 +57,9 @@ fn pinger_target(index: usize) -> TargetId {
     TargetId::new(format!("{PINGER_PREFIX}{index}").into_bytes())
 }
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "ping",
-    about = "clustard spike: ping/pong ask/tell between targets on one node"
-)]
-struct Args {
+/// Options for the `ping` subcommand.
+#[derive(Args, Debug)]
+pub(super) struct PingArgs {
     /// number of named listeners: ping0..ping{N-1}
     #[arg(short = 'n', long, default_value_t = 10)]
     listeners: usize,
@@ -88,9 +85,22 @@ struct Args {
     #[arg(long, default_value_t = 2.0, value_name = "SECS")]
     timeout: f64,
 
-    /// clustard internal logging: none = warn, -v = info, -vv = debug, -vvv = trace
-    #[arg(short, long, action = clap::ArgAction::Count)]
-    verbose: u8,
+    /// measurement knob: override `Config::view_refresh_backoff` (ms)
+    #[arg(long, hide = true, value_name = "MS")]
+    backoff_ms: Option<u64>,
+
+    /// measurement knob: override `Config::peer_queue_frames`
+    #[arg(long, hide = true, value_name = "FRAMES")]
+    queue_frames: Option<usize>,
+
+    /// measurement knob: override `Config::send_attempts`
+    #[arg(long, hide = true, value_name = "N")]
+    attempts: Option<u32>,
+
+    /// route self-owned traffic over the node's own connection instead of
+    /// the local registry bypass (`Config::local_bypass = false`)
+    #[arg(long)]
+    no_local_bypass: bool,
 }
 
 /// One named ping listener: the `Target` handler of its target. The ask
@@ -229,21 +239,28 @@ async fn run_pinger(
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let args = Args::parse();
+/// Entry point for the `ping` subcommand (called from `main`).
+pub(super) async fn run(args: PingArgs) -> ExitCode {
     if args.listeners == 0 || args.senders == 0 || args.count == 0 {
         eprintln!("need at least one listener, one sender and one ping");
         return ExitCode::FAILURE;
     }
-    init_tracing(args.verbose);
 
     let timeout = Duration::from_secs_f64(args.timeout);
+    let base = Config::default();
     let config = Config {
         ask_timeout: timeout,
         // § 12 validation requires ask_timeout ≥ activation_timeout.
         activation_timeout: (timeout / 2).min(Duration::from_secs(1)),
-        ..Config::default()
+        // Measurement knobs (LATENCY.md suspect table): each flag overrides
+        // one init-time tunable; unset keeps the library default.
+        view_refresh_backoff: args
+            .backoff_ms
+            .map_or(base.view_refresh_backoff, Duration::from_millis),
+        peer_queue_frames: args.queue_frames.unwrap_or(base.peer_queue_frames),
+        send_attempts: args.attempts.unwrap_or(base.send_attempts),
+        local_bypass: !args.no_local_bypass,
+        ..base
     };
 
     let store = Arc::new(StubStore::new(LOOPBACK_ADDR));
@@ -364,19 +381,4 @@ async fn main() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
-}
-
-/// `stderr` tracing at the requested verbosity; library internals stay
-/// silent without it.
-fn init_tracing(verbose: u8) {
-    let level = match verbose {
-        0 => tracing::Level::WARN,
-        1 => tracing::Level::INFO,
-        2 => tracing::Level::DEBUG,
-        _ => tracing::Level::TRACE,
-    };
-    tracing_subscriber::fmt()
-        .with_max_level(level)
-        .with_writer(std::io::stderr)
-        .init();
 }

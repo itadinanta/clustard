@@ -11,7 +11,7 @@
 //! `shutdown` unwinds every connection without depending on peer EOF.
 //!
 //! Reconnect backoff and idle `Ping`/`Pong` keepalive are not yet
-//! implemented (recorded deviation, examples/ping DESIGN): a dead conn
+//! implemented (recorded deviation, examples/benchmark DESIGN): a dead conn
 //! surfaces as a send error, and the client's retry path redials.
 
 use std::sync::{
@@ -64,7 +64,7 @@ type Refusal = (NackReason, Option<String>);
 
 /// Response diagnostic for a request whose target halted before the
 /// handler resolved it (the requester gets an error, not a timeout).
-const DROPPED_REQUEST_DIAG: &[u8] = b"target dropped the request";
+pub(crate) const DROPPED_REQUEST_DIAG: &[u8] = b"target dropped the request";
 
 impl Router {
     /// `true` once the node is shutting down.
@@ -484,7 +484,7 @@ fn spawn_writer(
 /// scan length → wait for more bytes), or `None` at EOF / protocol
 /// error / node stop. A `frame_len` `Err` (malformed or over cap) closes
 /// the connection: without a declared body length the stream cannot be
-/// resynchronized (examples/ping DESIGN deviation 4).
+/// resynchronized (examples/benchmark DESIGN deviation 4).
 async fn read_frame<R>(
     stream: &mut R,
     buf: &mut Vec<u8>,

@@ -11,7 +11,7 @@ Parent decision: `../../rnkr-rs/docs/adr/0001-cluster-architecture.md`
 (HRW) and D4 (lease CAS + epoch) and adds the ask/tell layer that replaces
 D3's role for new users.
 
-**Spike verification (2026-12-23).** `examples/ping` ran the ask/tell
+**Spike verification (2026-12-23).** `examples/benchmark` ran the ask/tell
 fabric end to end on one node (loopback carrier, `StubStore`, lazy
 activation): § 3.1 ephemeral allocation, § 4 placement, § 6 codec over a
 live stream (the `Response` body grammar — `from, target, status, payload`
@@ -21,7 +21,7 @@ live stream (the `Response` body grammar — `from, target, status, payload`
 start/shutdown, § 12 validation (50/50 pings, 0 failures). Status stays
 **[proposed]** — single-node coverage only; multi-node churn, the TCP
 carrier and Postgres remain untested. Implementation deviations from the
-text below (spike-local list in `examples/ping/DESIGN.md`):
+text below (spike-local list in `examples/benchmark/DESIGN.md`):
 
 - § 13 gained `Error::Remote` (remote handler `Err` + diagnostic bytes)
   and `Error::Config` (builder/validation failure).
@@ -298,6 +298,17 @@ its clients are external; here the sender *is* the library and can retry.
 4. Budget exhausted → explicit error (`PlacementExhausted`, `Unreachable`,
    `Timeout`): never Ok-and-lost (R-MSG-4). Pre-flight:
    `view.owner(from) != self` → `NotHosted`, no attempt made (R-ID-4).
+
+**Self-delivery bypass** (`Config::local_bypass`, default `true`
+[verified] by `tests/local_bypass.rs`): when placement resolves the
+owner to this node, the attempt skips steps 2–3's carrier — the
+envelope goes straight to the local registry and an ask's reply
+arrives on the envelope's respond channel instead of the pending
+table. Acceptance, refusal and `Busy`-retry semantics are identical
+to the wire receive path; only the carrier differs. `local_bypass =
+false` restores uniform wire routing for every message, self-owned
+included. The receive path is uniform either way: frames arriving
+from peers always traverse a connection.
 
 **Receive path** (routed frame):
 

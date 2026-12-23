@@ -84,11 +84,13 @@ shutdown · § 12 config validation.
    connection would require a body-length prefix in v2's header.)
 5. **Builder knob `loopback_transport()`**: the transport choice is a
    node-construction input; default stays TCP (`TcpTransport::bind`).
-6. **Uniform self-routing**: the send path has **no** local short-circuit —
-   a self-owned target is sent through `PeerPool` like any peer, which is
-   what makes the loopback carrier a full codec exercise. A direct
-   bypass (skip encode/dial for self-owned) is a later optimization, not a
-   semantic change.
+6. **Self-routing is configurable**: `Config::local_bypass` (default
+   `true`) delivers self-owned traffic straight to the registry,
+   skipping encode and the pool — the fastest path. `--no-local-bypass`
+   (or `local_bypass = false`) restores uniform wire self-routing,
+   which keeps the loopback carrier a full codec exercise. With the
+   bypass on, self-traffic only exercises the codec when a reply or a
+   peer message crosses a real connection.
 
 ## Performance anatomy
 

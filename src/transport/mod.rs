@@ -7,5 +7,5 @@
 mod connection;
 mod peer;
 
-pub(crate) use connection::{PeerConn, PeerPool, Router};
+pub(crate) use connection::{DROPPED_REQUEST_DIAG, PeerConn, PeerPool, Router};
 pub(crate) use peer::{LoopbackTransport, PeerStream, TcpTransport, Transport};

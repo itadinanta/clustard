@@ -352,7 +352,7 @@ pub(crate) fn decode(buf: &[u8]) -> Result<Frame> {
         }
         // Unknown type: there is no body-length field to frame past, so
         // the stream cannot be resynchronized — the reader Nacks
-        // `NotAccepted` and closes (examples/ping DESIGN deviation 4).
+        // `NotAccepted` and closes (examples/benchmark DESIGN deviation 4).
         _ => return Err(Error::NotAccepted),
     };
     // Trailing bytes after a complete frame mean a length lie upstream.

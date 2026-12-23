@@ -199,7 +199,7 @@ impl Registry {
                 // `activate`, so concurrent first-messages for ANY target
                 // serialize behind activations — coarse but correct
                 // (per-target flight costs a second map; recorded as a
-                // refinement point in examples/ping DESIGN).
+                // refinement point in examples/benchmark DESIGN).
                 let handler = match tokio::time::timeout(
                     self.config.activation_timeout,
                     self.factory.activate(target.clone()),

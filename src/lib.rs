@@ -4,7 +4,7 @@
 //! Canonical record of semantics: [`docs/DESIGN.md`](../docs/DESIGN.md)
 //! and [`docs/REQUIREMENTS.md`](../docs/REQUIREMENTS.md) — they are the
 //! source of truth over the implementation. Stages 1–2 (DESIGN § 18)
-//! are implemented; the `ping` spike (`cargo run --example ping`) runs
+//! are implemented; the `benchmark` example (`cargo run --example benchmark -- ping`) runs
 //! the fabric end to end on one node. `MemoryStore` (multi-node tests)
 //! and `PostgresStore` (Stage 3) stay `todo!()`.
 //!

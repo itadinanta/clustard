@@ -32,10 +32,10 @@ use crate::{
     Config,
     core::{Error, NodeIdentity, Result, TargetId},
     mapping::ClusterView,
-    routing::Registry,
+    routing::{Envelope, MsgCtx, Registry},
     serialization::{Frame, NackReason, ResponseStatus},
     topology::Member,
-    transport::{PeerConn, PeerPool},
+    transport::{DROPPED_REQUEST_DIAG, PeerConn, PeerPool},
 };
 
 /// Ask/tell handle handed out by a running node (R-ID-3).
@@ -53,7 +53,7 @@ pub struct Client {
     /// `msg_id` — ids are unique per node incarnation (§ 6), and
     /// `Ack`/`Nack` carry no `from`, so the id alone is the key; the
     /// expected `from` rides in the entry for the response check
-    /// (examples/ping DESIGN deviation 3). Std mutex: every critical
+    /// (examples/benchmark DESIGN deviation 3). Std mutex: every critical
     /// section is a map operation, never held across an `await`, so the
     /// sync `on_ack`/`on_nack` conn-task hooks can lock it too.
     pending: StdMutex<HashMap<u64, PendingExchange>>,
@@ -81,6 +81,14 @@ enum Expect {
 /// Resolution delivered to the waiting exchange: terminal, or retryable
 /// (`Nack(NotOwner|Busy)`) so the attempt loop refreshes and retries.
 enum Exchange {
+    Done(Result<Vec<u8>>),
+    Retry,
+}
+
+/// Outcome of one self-delivery attempt ([`run_local`](Client::run_local)):
+/// the exchange completed, or the local registry was saturated — the
+/// same retryable state the wire `Nack(Busy)` drives.
+enum Local {
     Done(Result<Vec<u8>>),
     Retry,
 }
@@ -235,6 +243,10 @@ impl Client {
     /// under the remaining budget. Retryable failures (NACK, connect
     /// error) refresh the view and retry; the overall `timeout` never
     /// extends.
+    ///
+    /// Under `Config::local_bypass` (default) an attempt whose owner is
+    /// this node skips the connection entirely ([`run_local`](Self::run_local));
+    /// the attempt budget and deadline apply to both carriers.
     async fn run_exchange(
         &self,
         frame: &Frame,
@@ -261,6 +273,24 @@ impl Client {
                 view.owner(target).cloned()
             }
             .ok_or(Error::NoView)?;
+            if self.config.local_bypass && owner.node_id == self.me.node_id() {
+                // Self-delivery bypass: straight to the local registry.
+                // No pending entry — the envelope's `respond` oneshot is
+                // the correlation, so the receive-path dedup machinery
+                // has nothing to do here.
+                match self
+                    .run_local(frame, from, target, msg_id, expect, remaining)
+                    .await
+                {
+                    Local::Done(result) => return result,
+                    Local::Retry if attempt < self.config.send_attempts => {
+                        tracing::debug!(attempt, "local delivery busy; refreshing view");
+                        tokio::time::sleep(self.config.view_refresh_backoff).await;
+                        continue;
+                    }
+                    Local::Retry => return Err(Error::PlacementExhausted),
+                }
+            }
             let (tx, mut rx) = oneshot::channel();
             self.pending.lock().expect("pending lock").insert(
                 msg_id,
@@ -315,6 +345,68 @@ impl Client {
     async fn send_via_pool(&self, owner: &Member, frame: Frame) -> Result<()> {
         let conn = self.peer_for(owner).await?;
         conn.try_send(frame)
+    }
+
+    /// Self-delivery (DESIGN § 7, `Config::local_bypass`): the envelope
+    /// goes straight to the registry — no encode, no pool, no pending
+    /// entry. Acceptance mirrors the connection receive path exactly:
+    /// a tell resolves once the app accepted (ack-after-activation,
+    /// R-MSG-4 / R-PLC-12), an ask awaits the handler's answer on the
+    /// envelope's own `respond` oneshot. `Busy` (mailbox or activation
+    /// saturation) maps to the same retryable path as the wire
+    /// `Nack(Busy)`; refusal is terminal.
+    async fn run_local(
+        &self,
+        frame: &Frame,
+        from: &TargetId,
+        target: &TargetId,
+        msg_id: u64,
+        expect: Expect,
+        remaining: Duration,
+    ) -> Local {
+        let (tx, rx) = oneshot::channel();
+        let (payload, respond) = match (frame, expect) {
+            (Frame::Ask { payload, .. }, Expect::Response) => (payload.clone(), Some(tx)),
+            (Frame::Tell { payload, .. }, Expect::Ack) => (payload.clone(), None),
+            // `run_exchange` only ever pairs an Ask frame with
+            // `Expect::Response` and a Tell frame with `Expect::Ack`.
+            _ => unreachable!("exchange kind matches its frame"),
+        };
+        let envelope = Envelope {
+            ctx: MsgCtx {
+                from: Some(from.clone()),
+                msg_id,
+                epoch: None, // Stage 4: exclusive-lease epoch.
+            },
+            payload,
+            respond,
+        };
+        if let Err(err) = self.registry.dispatch(target.clone(), envelope).await {
+            // Saturation is retryable (wire `Nack(Busy)` analogue);
+            // `NotAccepted` — refusal or activation timeout — is not
+            // (R-PLC-12).
+            return if matches!(err, Error::Busy) {
+                Local::Retry
+            } else {
+                Local::Done(Err(err))
+            };
+        }
+        match expect {
+            Expect::Ack => Local::Done(Ok(Vec::new())),
+            Expect::Response => match tokio::time::timeout(remaining, rx).await {
+                Ok(Ok(Ok(bytes))) => Local::Done(Ok(bytes)),
+                Ok(Ok(Err(diag))) => Local::Done(Err(Error::Remote(
+                    String::from_utf8_lossy(&diag).into_owned(),
+                ))),
+                // The target halted mid-handler: answer the error the
+                // wire path would have sent, not a silent timeout.
+                Ok(Err(_)) => Local::Done(Err(Error::Remote(
+                    String::from_utf8_lossy(DROPPED_REQUEST_DIAG).into_owned(),
+                ))),
+                // Overall deadline (R-MSG-8): terminal.
+                Err(_) => Local::Done(Err(Error::Timeout)),
+            },
+        }
     }
 
     /// Lazy-dial helper (§ 7 send step 2).
