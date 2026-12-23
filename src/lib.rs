@@ -3,9 +3,10 @@
 //!
 //! Canonical record of semantics: [`docs/DESIGN.md`](../docs/DESIGN.md)
 //! and [`docs/REQUIREMENTS.md`](../docs/REQUIREMENTS.md) — they are the
-//! source of truth over this scaffold. Every item here is a **stub**:
-//! signatures and invariants only, bodies `todo!()` until the DESIGN
-//! § 18 stages land.
+//! source of truth over the implementation. Stages 1–2 (DESIGN § 18)
+//! are implemented; the `ping` spike (`cargo run --example ping`) runs
+//! the fabric end to end on one node. `MemoryStore` (multi-node tests)
+//! and `PostgresStore` (Stage 3) stay `todo!()`.
 //!
 //! The parties of messaging are **target ids, not nodes** (R-MSG-1):
 //! messages flow `from` → `target` as arbitrary binary payloads; nodes

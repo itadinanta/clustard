@@ -7,8 +7,6 @@
 //! With the stub the node must not depend on any TCP listener for correct
 //! operation (R-SNG-2).
 
-#![allow(dead_code)] // scaffold: stub state gains readers with the Stage 1 bodies.
-
 use std::{sync::Mutex, time::Duration};
 
 use async_trait::async_trait;
@@ -51,16 +49,29 @@ impl StubStore {
 
 #[async_trait]
 impl MembershipStore for StubStore {
-    async fn heartbeat(&self, _me: &NodeIdentity, _ttl: Duration) -> Result<()> {
-        todo!() // Stage 1: stamp `Member::of(me, &self.address)` into `live`.
+    async fn heartbeat(&self, me: &NodeIdentity, _ttl: Duration) -> Result<()> {
+        // The stub has no clock to expire rows: the row exists while
+        // `live` holds it; `leave` removes it.
+        *self.live.lock().expect("stub store lock") = Some(Member::of(me, &self.address));
+        Ok(())
     }
 
     async fn members(&self) -> Result<Vec<Member>> {
-        todo!() // Stage 1: `live` as a one-row (or empty) vec.
+        Ok(self
+            .live
+            .lock()
+            .expect("stub store lock")
+            .clone()
+            .into_iter()
+            .collect())
     }
 
-    async fn leave(&self, _me: &NodeIdentity) -> Result<()> {
-        todo!() // Stage 1: clear `live` if the row is mine.
+    async fn leave(&self, me: &NodeIdentity) -> Result<()> {
+        let mut live = self.live.lock().expect("stub store lock");
+        if live.as_ref().is_some_and(|row| row.node_id == me.node_id()) {
+            *live = None;
+        }
+        Ok(())
     }
 }
 
@@ -72,24 +83,25 @@ impl LeaseStore for StubStore {
         _me: &NodeIdentity,
         _ttl: Duration,
     ) -> Result<Option<Epoch>> {
-        // Stage 1: always `Some(STUB_EPOCH)` — epoch-1 grants, R-SNG-1.
-        todo!()
+        // Epoch-1 grants, R-SNG-1: there is no other holder to fence.
+        Ok(Some(STUB_EPOCH))
     }
 
     async fn renew(
         &self,
         _me: &NodeIdentity,
-        _targets: &[TargetId],
+        targets: &[TargetId],
         _ttl: Duration,
     ) -> Result<Vec<TargetId>> {
-        todo!() // Stage 1: keep every target (return the input).
+        // The stub never loses a lease: every target is still held.
+        Ok(targets.to_vec())
     }
 
     async fn release(&self, _target: &TargetId, _me: &NodeIdentity) -> Result<()> {
-        todo!() // Stage 1: no-op.
+        Ok(())
     }
 
     async fn release_all(&self, _me: &NodeIdentity) -> Result<()> {
-        todo!() // Stage 1: no-op.
+        Ok(())
     }
 }

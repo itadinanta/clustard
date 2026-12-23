@@ -33,8 +33,8 @@ impl Member {
     /// Row for `me` advertising `address`.
     pub fn of(me: &NodeIdentity, address: &str) -> Self {
         Self {
-            node_id: me.name.clone(),
-            boot_id: me.boot_id.to_string(),
+            node_id: me.node_id().to_owned(),
+            boot_id: me.boot_id().to_string(),
             address: address.to_owned(),
         }
     }

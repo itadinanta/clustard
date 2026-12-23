@@ -1,52 +1,88 @@
-//! Node identity: a stable **name** for placement plus an **incarnation**
-//! id for fencing. Ported verbatim from rnkr-rs
-//! `rnkr-cluster/src/identity.rs` (DESIGN § 2, parent ADR-0001 "D1
-//! refinement").
+//! [`NodeIdentity`]: the node's identity tokens (DESIGN § 2,
+//! `[verified-in-rnkr]` — ported from rnkr-rs `identity.rs`).
 
 use uuid::Uuid;
 
-/// Who this process is in the cluster. Two tokens, one role each:
+/// Fallback node name when neither the constructor argument nor
+/// `CLUSTARD_NODE_NAME` supplies one (single-node/dev default).
+const DEFAULT_NODE_NAME: &str = "node-0";
+
+/// The node's identity: stable name, per-incarnation boot id, display
+/// address.
 ///
-/// * [`name`](Self::name) — **placement**: HRW hashes the name, so it must
-///   be stable across restarts (K8s supplies `POD_NAME`); a restarted pod
-///   keeps its targets placed on it.
-/// * [`boot_id`](Self::boot_id) — **incarnation**: a fresh UUIDv4 minted
-///   at process start, never persisted, compared for equality only. Every
-///   process start is a new lease holder: the acquire CAS sees a holder
-///   change (same name, new boot id) and bumps the epoch, so a restarted
-///   pod cannot inherit the previous boot's lease.
-///
-/// Node identity exists for membership, incarnation fencing and the
-/// connection handshake — never as a message party: the parties of
-/// messaging are target ids (DESIGN § 2, R-MSG-1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// See DESIGN § 2 for what each token proves: the **name** is stable across
+/// restarts (same StatefulSet ordinal → same placements); the **boot id**
+/// distinguishes two processes claiming the same name (never persisted — a
+/// persisted boot id is a zombie); the address is display/store metadata,
+/// never identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeIdentity {
-    /// Stable node name (`members.node_id`); injectable, restart-stable.
-    pub name: String,
-    /// Incarnation id, unique per process start, equality-only.
-    pub boot_id: Uuid,
+    node_id: String,
+    boot_id: Uuid,
+    address: String,
 }
 
 impl NodeIdentity {
-    /// Identity `name` with a freshly minted incarnation id.
-    pub fn new(name: impl Into<String>) -> Self {
-        let _ = name;
-        // Stage 1: `Self { name: name.into(), boot_id: Uuid::new_v4() }`.
-        todo!()
+    /// Name from the argument, or from `CLUSTARD_NODE_NAME` when empty, or
+    /// the `DEFAULT_NODE_NAME` constant when neither is set; a fresh
+    /// random boot id (UUIDv4, never persisted); empty address until the
+    /// node sets it.
+    pub fn new(node_id: impl Into<String>) -> Self {
+        let node_id: String = node_id.into();
+        let node_id = match node_id.as_str() {
+            "" => std::env::var("CLUSTARD_NODE_NAME")
+                .ok()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| {
+                    tracing::warn!(
+                        "no node name given and CLUSTARD_NODE_NAME unset; using \
+                         {DEFAULT_NODE_NAME:?} (single-node default)"
+                    );
+                    DEFAULT_NODE_NAME.to_owned()
+                }),
+            name => name.to_owned(),
+        };
+        Self {
+            node_id,
+            boot_id: Uuid::new_v4(),
+            address: String::new(),
+        }
     }
 
-    /// Identity with an explicit incarnation id — for tests and golden
-    /// vectors; production code mints a fresh one via [`Self::new`].
-    pub fn with_boot_id(name: impl Into<String>, boot_id: Uuid) -> Self {
+    /// Identity with an explicit name, boot id and address — for tests,
+    /// golden vectors and the node's own post-bind reconstruction;
+    /// production code mints a fresh boot id via [`Self::new`].
+    pub fn with_boot_id(node_id: impl Into<String>, boot_id: Uuid, address: String) -> Self {
         Self {
-            name: name.into(),
+            node_id: node_id.into(),
             boot_id,
+            address,
         }
+    }
+
+    /// Stable across restarts; the placement input (§ 4).
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    /// Unique per process start; equality only, never ordered (§ 2).
+    pub fn boot_id(&self) -> Uuid {
+        self.boot_id
+    }
+
+    /// Where peers reach this node (display/store metadata).
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Human-readable `node_id@boot`, the id frames and logs carry.
+    pub fn display(&self) -> String {
+        self.to_string()
     }
 }
 
 impl std::fmt::Display for NodeIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}@{}", self.name, self.boot_id)
+        write!(f, "{}@{}", self.node_id, self.boot_id)
     }
 }

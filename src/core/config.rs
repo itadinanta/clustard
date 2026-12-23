@@ -127,7 +127,82 @@ impl Config {
     /// outrun expiry), activation timeout > 0, mailbox capacity > 0, ask
     /// timeout ≥ activation timeout.
     pub fn validate(&self) -> crate::core::Result<()> {
-        let _ = self;
-        todo!()
+        // Positive-duration invariants: the poll loop ticks on
+        // `poll_interval`, divides for the due-renew schedule, and the
+        // store stamps TTLs.
+        for (name, d) in [
+            ("poll_interval", self.poll_interval),
+            ("membership_ttl", self.membership_ttl),
+            ("lease_ttl", self.lease_ttl),
+            ("lease_renew", self.lease_renew),
+            ("activation_timeout", self.activation_timeout),
+        ] {
+            if d.is_zero() {
+                return Err(crate::core::Error::Config(format!("{name} must be > 0")));
+            }
+        }
+        // A renew interval longer than the TTL lets leases expire between
+        // renewals (§ 10).
+        if self.lease_renew > self.lease_ttl {
+            return Err(crate::core::Error::Config(format!(
+                "lease_renew ({:?}) must be ≤ lease_ttl ({:?})",
+                self.lease_renew, self.lease_ttl
+            )));
+        }
+        // Heartbeats must outrun expiry: a poll slower than the TTL lets
+        // the row expire between beats.
+        if self.poll_interval > self.membership_ttl {
+            return Err(crate::core::Error::Config(format!(
+                "poll_interval ({:?}) must be ≤ membership_ttl ({:?})",
+                self.poll_interval, self.membership_ttl
+            )));
+        }
+        // The ask deadline must not fire before the activation it waits
+        // for (§ 12).
+        if self.ask_timeout < self.activation_timeout {
+            return Err(crate::core::Error::Config(format!(
+                "ask_timeout ({:?}) must be ≥ activation_timeout ({:?})",
+                self.ask_timeout, self.activation_timeout
+            )));
+        }
+        // Zero-capacity bounded queues panic at construction (tokio mpsc);
+        // a zero activation semaphore would deadlock activation.
+        for (name, n) in [
+            ("mailbox_capacity", self.mailbox_capacity),
+            ("peer_queue_frames", self.peer_queue_frames),
+            (
+                "max_concurrent_activations",
+                self.max_concurrent_activations,
+            ),
+            (
+                "ephemeral_registry_capacity",
+                self.ephemeral_registry_capacity,
+            ),
+        ] {
+            if n == 0 {
+                return Err(crate::core::Error::Config(format!("{name} must be > 0")));
+            }
+        }
+        if self.alloc_probe_cap == 0 {
+            return Err(crate::core::Error::Config(
+                "alloc_probe_cap must be > 0".into(),
+            ));
+        }
+        // Size caps vs the wire format (R-TRN-5): the target length rides
+        // a u16 field, and a frame must fit its 16-byte header.
+        if self.max_target_len > u16::MAX as usize {
+            return Err(crate::core::Error::Config(format!(
+                "max_target_len ({}) exceeds the u16 wire cap",
+                self.max_target_len
+            )));
+        }
+        if self.max_frame_len < crate::serialization::HEADER_LEN {
+            return Err(crate::core::Error::Config(format!(
+                "max_frame_len ({}) is below the {}-byte frame header",
+                self.max_frame_len,
+                crate::serialization::HEADER_LEN
+            )));
+        }
+        Ok(())
     }
 }

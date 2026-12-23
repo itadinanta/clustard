@@ -3,6 +3,6 @@
 
 mod codec;
 
-// Stage 2 re-adds `NackReason`, `ResponseStatus`, `encode` and `decode`
-// here once the transport and client speak the codec.
-pub(crate) use codec::Frame;
+pub(crate) use codec::{
+    Frame, HEADER_LEN, NackReason, ResponseStatus, check_frame_caps, decode, encode, frame_len,
+};

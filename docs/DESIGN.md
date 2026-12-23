@@ -11,6 +11,40 @@ Parent decision: `../../rnkr-rs/docs/adr/0001-cluster-architecture.md`
 (HRW) and D4 (lease CAS + epoch) and adds the ask/tell layer that replaces
 D3's role for new users.
 
+**Spike verification (2026-12-23).** `examples/ping` ran the ask/tell
+fabric end to end on one node (loopback carrier, `StubStore`, lazy
+activation): § 3.1 ephemeral allocation, § 4 placement, § 6 codec over a
+live stream (the `Response` body grammar — `from, target, status, payload`
+— is now pinned by round-trip and incremental-framing tests in
+`serialization/codec.rs`), § 7 send + receive paths including the routed
+`Response`, § 8 handshake, § 9.1 activation + per-target mailbox, § 11
+start/shutdown, § 12 validation (50/50 pings, 0 failures). Status stays
+**[proposed]** — single-node coverage only; multi-node churn, the TCP
+carrier and Postgres remain untested. Implementation deviations from the
+text below (spike-local list in `examples/ping/DESIGN.md`):
+
+- § 13 gained `Error::Remote` (remote handler `Err` + diagnostic bytes)
+  and `Error::Config` (builder/validation failure).
+- § 6: the pending-ask table correlates by `msg_id` alone (`Ack`/`Nack`
+  carry no `from`; ids are unique per node incarnation, the entry stores
+  the expected `from` for validation).
+- § 6/§ 8: an unknown `msg_type` closes the connection instead of "Nack,
+  connection kept" — without a body-length prefix the stream cannot be
+  framed past it; a late/duplicate `Hello` likewise closes.
+- § 8: inbound (accepted) connections are self-driving — the reader task
+  owns the connection's outbound queue, and EOF or the node's stop
+  signal ends the connection (dropping the queue ends the writer).
+- § 8: keepalive `Ping`/`Pong` frames exist in the codec, but no timer
+  sends them; connections are lazy and dropped on view change.
+- § 9.1: single-flight activation is coarse — one gate per node sized by
+  `max_concurrent_activations`, not per target id; per-target flights are
+  a later refinement.
+- § 10: lease acquire/renew is not wired into the poll loop (`Ownership::
+  Exclusive` + `MsgCtx.epoch` land in Stage 4; the default `View` policy
+  holds no leases).
+- § 8/§ 11: transport choice is a builder knob (`loopback_transport()`);
+  the default is TCP (`TcpTransport::bind(addr, connect_timeout)`).
+
 ## 1. Positioning
 
 clustard is a library, not a service. One crate:

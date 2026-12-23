@@ -39,8 +39,21 @@ impl TargetId {
 }
 
 impl std::fmt::Debug for TargetId {
-    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Stage 1: escaped hex (`TargetId(0a1bff…)`).
-        todo!()
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Printable ASCII shows as `"name"`; anything else as `hex:…`, so
+        // ephemeral ids stay recognizable in logs without hiding that
+        // they are binary.
+        match std::str::from_utf8(&self.0) {
+            Ok(text) if !text.is_empty() && text.chars().all(|c| c.is_ascii_graphic()) => {
+                write!(f, "TargetId({text:?})")
+            }
+            _ => {
+                f.write_str("TargetId(hex:")?;
+                for byte in &self.0 {
+                    write!(f, "{byte:02x}")?;
+                }
+                f.write_str(")")
+            }
+        }
     }
 }

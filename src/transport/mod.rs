@@ -7,7 +7,5 @@
 mod connection;
 mod peer;
 
-// Stage 2 re-adds `PeerConn`, `PeerStream` and `TcpTransport` here once
-// the node binds a transport and dials peers.
-pub(crate) use connection::PeerPool;
-pub(crate) use peer::Transport;
+pub(crate) use connection::{PeerConn, PeerPool, Router};
+pub(crate) use peer::{LoopbackTransport, PeerStream, TcpTransport, Transport};

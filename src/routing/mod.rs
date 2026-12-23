@@ -6,6 +6,5 @@
 
 mod registry;
 
+pub(crate) use registry::{Envelope, Registry};
 pub use registry::{EphemeralTarget, Factory, MsgCtx, Target};
-// Stage 2 re-adds `Envelope` here once the node receive path consumes it.
-pub(crate) use registry::Registry;

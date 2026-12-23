@@ -10,7 +10,9 @@
 //! assignment and every view hash across the cluster, so a deliberate
 //! change is a coordinated rollout event, not a silent one.
 
-#![allow(dead_code)] // scaffold: seed, framing and placement helpers gain readers with the Stage 1 bodies.
+use std::hash::Hasher;
+
+use twox_hash::XxHash64;
 
 use crate::core::TargetId;
 use crate::topology::Member;
@@ -26,11 +28,9 @@ const HASH_SEED: u64 = 0x43_4C_53_54;
 /// cannot shift the digest (`[b"ab"]` and `[b"a", b"b"]` hash
 /// differently). Framing: 8-byte LE length, then the bytes — rnkr-rs
 /// framing, generalized from `&str` to bytes.
-fn write_field(hasher: &mut twox_hash::XxHash64, field: &[u8]) {
-    let _ = (hasher, field);
-    // Stage 1: `hasher.write(&(field.len() as u64).to_le_bytes());
-    // hasher.write(field);` — pinned framing, golden-tested.
-    todo!()
+fn write_field(hasher: &mut XxHash64, field: &[u8]) {
+    hasher.write(&(field.len() as u64).to_le_bytes());
+    hasher.write(field);
 }
 
 /// HRW score of member `name` for `target`:
@@ -39,8 +39,10 @@ fn write_field(hasher: &mut twox_hash::XxHash64, field: &[u8]) {
 /// `argmax` over the live members: deterministic on every node that sees
 /// the same live set.
 fn score(name: &str, target: &TargetId) -> u64 {
-    let _ = (name, target);
-    todo!()
+    let mut hasher = XxHash64::with_seed(HASH_SEED);
+    write_field(&mut hasher, name.as_bytes());
+    hasher.write(target.as_bytes());
+    hasher.finish()
 }
 
 /// A snapshot of the live member set with its identity: the rows sorted
@@ -60,14 +62,20 @@ impl ClusterView {
     /// View over `members`: sorted, then content-hashed. Duplicate
     /// `node_id`s are not deduplicated (the table's primary key
     /// guarantees them away; the stub returns at most one row).
-    pub fn new(members: Vec<Member>) -> Self {
-        let _ = members;
-        todo!()
+    pub fn new(mut members: Vec<Member>) -> Self {
+        members.sort();
+        let hash = Self::content_hash_of(&members);
+        Self { members, hash }
     }
 
     fn content_hash_of(members: &[Member]) -> u64 {
-        let _ = members;
-        todo!()
+        let mut hasher = XxHash64::with_seed(HASH_SEED);
+        for member in members {
+            write_field(&mut hasher, member.node_id.as_bytes());
+            write_field(&mut hasher, member.boot_id.as_bytes());
+            write_field(&mut hasher, member.address.as_bytes());
+        }
+        hasher.finish()
     }
 
     /// The live members, sorted.
@@ -100,7 +108,13 @@ impl ClusterView {
     /// a target owned by X under view V stays owned by X under every
     /// subset view V′ ⊆ V containing X.
     pub fn owner(&self, target: &TargetId) -> Option<&Member> {
-        let _ = target;
-        todo!()
+        let mut best: Option<(&Member, u64)> = None;
+        for member in &self.members {
+            let score = score(&member.node_id, target);
+            if best.is_none_or(|(_, best)| score > best) {
+                best = Some((member, score));
+            }
+        }
+        best.map(|(member, _)| member)
     }
 }

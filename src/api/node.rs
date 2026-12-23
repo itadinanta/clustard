@@ -14,20 +14,29 @@
 //! drain or NACK inbound queue → `release_all` → `leave` → close peer
 //! connections → drop pending asks with `Shutdown` (R-OPS-2).
 
-#![allow(dead_code)] // scaffold: node wiring (poll loop, lifecycle) lands with the Stage 1/2 bodies.
-
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::{
     api::Client,
-    core::{Config, NodeIdentity, Result},
+    core::{Config, Error, NodeIdentity, Result},
     mapping::{ClusterView, LeaseStore},
     routing::{EphemeralTarget, Factory, Registry},
-    topology::{Member, MembershipStore},
-    transport::{PeerPool, Transport},
+    topology::MembershipStore,
+    transport::{LoopbackTransport, PeerConn, PeerPool, Router, TcpTransport, Transport},
 };
+
+/// Address stamped into the membership row when the loopback carrier runs
+/// without an explicit `advertise_addr` (the carrier ignores it; the stub
+/// store only needs *an* address).
+const LOOPBACK_ADDR: &str = "loopback";
 
 /// Entry point for building a node: identity, advertise address, the
 /// coordination stores, the app's factory, config →
@@ -40,6 +49,10 @@ pub struct ClusterNodeBuilder {
     leases: Option<Arc<dyn LeaseStore>>,
     factory: Option<Arc<dyn Factory>>,
     config: Config,
+    /// Serve the fabric on in-process duplex streams instead of binding
+    /// TCP (examples/ping spike, DESIGN § 8: the seam's single-node
+    /// carrier, R-SNG-2).
+    loopback: bool,
 }
 
 impl ClusterNodeBuilder {
@@ -82,11 +95,139 @@ impl ClusterNodeBuilder {
         self
     }
 
+    /// Serve the fabric over **in-process duplex streams** instead of a
+    /// TCP listener (the `Transport` seam's single-node carrier:
+    /// examples/ping spike; frames run the full codec + handshake path
+    /// without sockets, and the node needs no listener, R-SNG-2). The
+    /// default is TCP on the advertise address.
+    pub fn loopback_transport(mut self) -> Self {
+        self.loopback = true;
+        self
+    }
+
     /// Validate config, perform the first heartbeat + first view fetch,
     /// bind the peer listener, and spawn the poll loop (mirrors
     /// `ClusterLocator::start`, § 11).
     pub async fn start(self) -> Result<Arc<ClusterNode>> {
-        todo!()
+        self.config.validate()?;
+        let me = self
+            .identity
+            .ok_or_else(|| Error::Config("builder needs .identity(..)".into()))?;
+        let membership = self
+            .membership
+            .ok_or_else(|| Error::Config("builder needs .stores(..)".into()))?;
+        let leases = self
+            .leases
+            .ok_or_else(|| Error::Config("builder needs .stores(..)".into()))?;
+        let factory = self
+            .factory
+            .ok_or_else(|| Error::Config("builder needs .factory(..)".into()))?;
+
+        // Establishment seam: the single-node carrier or TCP on the
+        // advertise address (the actually-bound address is what peers
+        // dial, `:0` resolves here).
+        let (transport, advertise_addr): (Arc<dyn Transport>, String) = if self.loopback {
+            (
+                Arc::new(LoopbackTransport::new()),
+                self.advertise_addr
+                    .unwrap_or_else(|| LOOPBACK_ADDR.to_owned()),
+            )
+        } else {
+            let requested = self.advertise_addr.ok_or_else(|| {
+                Error::Config("advertise_addr required unless loopback_transport()".into())
+            })?;
+            let tcp = TcpTransport::bind(&requested, self.config.connect_timeout).await?;
+            let bound = tcp.local_addr()?;
+            (Arc::new(tcp), bound)
+        };
+
+        // First heartbeat, then the first view fetch: placement must be
+        // answerable before the node serves (§ 11, rnkr start order).
+        membership
+            .heartbeat(&me, self.config.membership_ttl)
+            .await?;
+        let members = membership.members().await?;
+        let view = Arc::new(RwLock::new(ClusterView::new(members)));
+
+        let (stop, stop_rx) = watch::channel(false);
+        let registry = Registry::new(factory, me.clone(), self.config);
+        let pool = PeerPool::new(Arc::clone(&transport));
+        let client = Client::new(
+            me.clone(),
+            Arc::clone(&view),
+            Arc::clone(&pool),
+            Arc::clone(&registry),
+            self.config,
+            stop_rx.clone(),
+        );
+        let router = Arc::new(Router {
+            me: me.clone(),
+            config: self.config,
+            view: Arc::clone(&view),
+            registry: Arc::clone(&registry),
+            client: Arc::clone(&client),
+            shutting_down: AtomicBool::new(false),
+            stop: stop_rx.clone(),
+        });
+        pool.set_router(&router);
+
+        // Accept loop: inbound conns until the stop signal (R-SNG-2: with
+        // the loopback carrier this is the node's own dial queue).
+        {
+            let transport = Arc::clone(&transport);
+            let router = Arc::clone(&router);
+            let mut stop = stop_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    if *stop.borrow_and_update() {
+                        break;
+                    }
+                    tokio::select! { biased;
+                        _ = stop.wait_for(|stopping| *stopping) => break,
+                        inbound = transport.accept() => match inbound {
+                            Ok(stream) => {
+                                let router = Arc::clone(&router);
+                                // `accepted` drives the conn to
+                                // completion: EOF or the node's stop
+                                // signal ends it; nothing else holds
+                                // the conn (§ 8).
+                                tokio::spawn(async move {
+                                    PeerConn::accepted(stream, router).await;
+                                });
+                            }
+                            Err(err) => {
+                                tracing::debug!(%err, "accept failed; stopping accept loop");
+                                break;
+                            }
+                        },
+                    }
+                }
+            });
+        }
+        let loop_handle = spawn_poll_loop(
+            me.clone(),
+            Arc::clone(&membership),
+            Arc::clone(&view),
+            Arc::clone(&registry),
+            Arc::clone(&pool),
+            self.config,
+            stop_rx,
+        );
+
+        Ok(Arc::new(ClusterNode {
+            me,
+            advertise_addr,
+            membership,
+            leases,
+            registry,
+            pool,
+            view,
+            client,
+            config: self.config,
+            router,
+            stop,
+            loop_handle: Mutex::new(Some(loop_handle)),
+        }))
     }
 }
 
@@ -98,13 +239,14 @@ pub struct ClusterNode {
     membership: Arc<dyn MembershipStore>,
     leases: Arc<dyn LeaseStore>,
     registry: Arc<Registry>,
-    transport: Arc<dyn Transport>,
     pool: Arc<PeerPool>,
     /// Last applied view; sends read it, the poll loop swaps it on a
     /// content-hash change (R-MEM-4/5).
     view: Arc<RwLock<ClusterView>>,
     client: Arc<Client>,
     config: Config,
+    /// The receive-path router (shutdown flips its stop-accepting flag).
+    router: Arc<Router>,
     /// Poll loop stop signal; `true` once shutdown began.
     stop: watch::Sender<bool>,
     loop_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -148,26 +290,122 @@ impl ClusterNode {
     /// message. The handle is RAII — dropping it unregisters. Ephemeral
     /// ids are never leased (R-PLC-10).
     pub async fn allocate(&self) -> Result<EphemeralTarget> {
-        todo!() // Stage 2: registry.allocate(&self.view().await, &self.me).
+        let view = self.view.read().await;
+        self.registry.allocate(&view, &self.me).await
     }
 
     /// Graceful shutdown, full sequence per DESIGN § 11 / R-OPS-2.
     pub async fn shutdown(&self) {
-        todo!()
+        // Stop the poll loop first, then refuse new inbound (§ 11
+        // stop-accepting: queued frames get `NotAccepted` Nacks).
+        let _ = self.stop.send(true);
+        self.router.shutting_down.store(true, Ordering::Relaxed);
+        // Inbound queues are drained unwritten / NACKed, not executed
+        // (the spike takes the NACK side of § 11's drain-or-NACK).
+        self.registry.shutdown().await;
+        self.client.fail_pending().await;
+        if let Err(err) = self.leases.release_all(&self.me).await {
+            tracing::warn!(%err, "lease release_all failed");
+        }
+        if let Err(err) = self.membership.leave(&self.me).await {
+            tracing::warn!(%err, "membership leave failed");
+        }
+        self.pool.close_all();
+        if let Some(handle) = self.loop_handle.lock().await.take() {
+            // The loop selects on the stop signal, so this resolves
+            // within one await point; the bound is belt-and-braces.
+            let _ = tokio::time::timeout(self.config.poll_interval.saturating_mul(2), handle).await;
+        }
+        tracing::debug!(node = %self.me, "node shut down");
     }
+}
 
-    /// The poll loop body (§ 11): stop-flag first, then heartbeat →
-    /// members poll → [`apply_view`](Self::apply_view) on hash change →
-    /// due batch lease renew (lost → `registry.halt`).
-    async fn poll_loop(&self) {
-        todo!()
-    }
+/// The poll loop (§ 11), owned by its task: cloned handles, stop signal.
+/// Per tick: heartbeat → members poll → [`apply_view`] on content-hash
+/// change. Lease renewal under `Ownership::Exclusive` is Stage 4 (the
+/// registry does not track held leases yet; under `View` — the default —
+/// nothing is held); recorded deviation, examples/ping DESIGN.
+fn spawn_poll_loop(
+    me: NodeIdentity,
+    membership: Arc<dyn MembershipStore>,
+    view: Arc<RwLock<ClusterView>>,
+    registry: Arc<Registry>,
+    pool: Arc<PeerPool>,
+    config: Config,
+    mut stop: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(config.poll_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            // Stop flag at the TOP of the iteration, not only via the
+            // wait (rnkr-rs hung-test lesson: a `changed()`-only loop
+            // misses a stop that fired mid-tick).
+            if *stop.borrow_and_update() {
+                break;
+            }
+            tokio::select! { biased;
+                _ = stop.wait_for(|stopping| *stopping) => break,
+                _ = ticker.tick() => {}
+            }
+            if let Err(err) = membership.heartbeat(&me, config.membership_ttl).await {
+                // Store flakiness must not drop the placement basis:
+                // keep the last view (R-MEM-5).
+                tracing::warn!(%err, "heartbeat failed; keeping last view");
+            }
+            match membership.members().await {
+                Ok(members) => {
+                    let new_view = ClusterView::new(members);
+                    let changed = view.read().await.content_hash() != new_view.content_hash();
+                    if changed {
+                        apply_view(&view, &registry, &pool, new_view).await;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "members poll failed; keeping last view");
+                }
+            }
+        }
+        tracing::debug!("poll loop stopped");
+    })
+}
 
-    /// Swap the view and react (rnkr `apply_view` analogue): registry
-    /// ephemeral move-out scan + release/unload of moved-away targets,
-    /// close connections to departed members (R-MEM-6, § 3.1, § 10).
-    async fn apply_view(&self, members: Vec<Member>) {
-        let _ = members;
-        todo!()
+/// Swap the view and react (rnkr `apply_view` analogue): registry
+/// ephemeral move-out scan, then the swap, then close connections to
+/// departed members (R-MEM-6, § 3.1, § 10).
+async fn apply_view(
+    view: &Arc<RwLock<ClusterView>>,
+    registry: &Arc<Registry>,
+    pool: &Arc<PeerPool>,
+    new_view: ClusterView,
+) {
+    let departed: Vec<String> = {
+        let current = view.read().await;
+        let live: HashSet<&str> = new_view
+            .members()
+            .iter()
+            .map(|m| m.node_id.as_str())
+            .collect();
+        current
+            .members()
+            .iter()
+            .filter(|m| !live.contains(m.node_id.as_str()))
+            .map(|m| m.node_id.clone())
+            .collect()
+    };
+    tracing::debug!(
+        members = new_view.len(),
+        content_hash = new_view.content_hash(),
+        "view change"
+    );
+    // Ephemeral move-out scan under the new view (§ 3.1) before the swap
+    // so handlers racing on the old view cannot re-register.
+    registry.apply_view(&new_view).await;
+    *view.write().await = new_view;
+    // Drop conns to nodes no longer in the view (R-MEM-6); their traffic
+    // is gone, redial happens lazily if a row reappears.
+    for name in departed {
+        tracing::debug!(peer = %name, "member departed; closing peer connection");
+        pool.close(&name);
     }
 }

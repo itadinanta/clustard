@@ -22,6 +22,19 @@ pub enum Error {
     /// Ask: response deadline; tell: ack deadline.
     #[error("timed out")]
     Timeout,
+    /// The remote handler ran and returned `Err` (`ask` only; carried by
+    /// the response frame's `status=Error` payload). Distinct from
+    /// [`Error::NotAccepted`] (delivery or activation refused before the
+    /// handler ran): here the target accepted the message and its logic
+    /// failed. Added by the examples/ping spike, owner-approved
+    /// 2026-12-22 (DESIGN § 13). The string is the remote diagnostic —
+    /// untrusted text from the peer.
+    #[error("remote handler error: {0}")]
+    Remote(String),
+    /// Config validation or builder-precondition failure at construction
+    /// time (`Config::validate`, `ClusterNode::builder()…start()`).
+    #[error("invalid configuration: {0}")]
+    Config(String),
     /// Mailbox / pending-activation slot full after retries (R-MSG-8).
     #[error("target busy")]
     Busy,
