@@ -26,11 +26,21 @@ ClusterNode::builder()
 - **Factory refusal.** Only the exact shape `ping{i}`, `i < N`, activates —
   the DESIGN § 3.1 discipline that foreign-shaped ids (stale/spoofed
   ephemeral ids, junk) get `None` → `Nack(NotAccepted)`.
-- **Sender = ephemeral handle + `ask_with`.** One `node.allocate()` per
-  sender, held (RAII) across the run; every ping is
-  `client.ask_with(&reply.id, pingX, b"ping").timeout(d)`. The pending-ask
-  table on this node correlates the `(from, msg_id)` round trip; latency is
-  `Instant` before/after the await.
+- **Pingers = named ids (default) or ephemeral handles + `ask_with`.**
+  Named mode builds `pong0`…`pong{M-1}` and claims them by placement:
+  the startup filter `view.owner(pongX) == self` is the same test
+  `Client::check_hosted` applies to domain-id `from` parties (R-ID-4) —
+  the ephemeral path short-circuits it via the ephemeral registry, so
+  named mode is what exercises the *view-placement* branch and the reply
+  routing back to a placed domain id. Pingers are send-only: `Response`
+  frames correlate in the pending-ask table and bypass the registry's
+  dispatch/activation path, so no `pongX` target is activated and the
+  factory refuses the shape. Ephemeral mode (`--ephemeral`) is the
+  original path: one `node.allocate()` per pinger, held (RAII) across the
+  run. Either way every ping is
+  `client.ask_with(&from, pingX, b"ping").timeout(d)`; the pending-ask
+  table on this node correlates the `(from, msg_id)` round trip; latency
+  is `Instant` before/after the await.
 - **Loopback transport.** `LoopbackTransport` implements the crate-internal
   `Transport` seam: `dial` returns one end of a `tokio::io::duplex` pair
   and hands the other end to the node's own accept queue. The node dials
@@ -45,11 +55,14 @@ ClusterNode::builder()
 
 ## What the spike exercises (all DESIGN `[proposed]`)
 
-§ 3.1 ephemeral allocation (random-start nonce probe, RAII unregister) ·
-§ 4 HRW owner over the one-row view · § 6 codec over a live stream
-(`Hello`/`Ask`/`Ack`-free ask/`Response`) · § 7 send path (pre-flight
-`owner(from) == self`, pending correlation, timeout) + receive path
-(ownership check, activation, response routing back to `from`) · § 8
+§ 3.1 ephemeral allocation (random-start nonce probe, RAII unregister —
+`--ephemeral`) and named domain ids as `from` parties with no allocation
+(named mode) · § 4 HRW owner over the one-row view · § 6 codec over a live
+stream (`Hello`/`Ask`/`Ack`-free ask/`Response`) · § 7 send path
+(pre-flight `owner(from) == self` — both branches: the ephemeral-registry
+fast path and the view-placement branch for named `from` ids — pending
+correlation, timeout) + receive path (ownership check, activation,
+response routing back to `from`, including a domain-id `from`) · § 8
 handshake over the seam · § 9.1 activation single-flight + per-target
 mailbox · § 11 start (first heartbeat, first view, poll loop) and graceful
 shutdown · § 12 config validation.

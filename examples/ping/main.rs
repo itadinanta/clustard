@@ -2,9 +2,15 @@
 //! DESIGN.md in this directory).
 //!
 //! N named ping listeners (`ping0`..`ping{N-1}`) answer `"ping"` asks with
-//! `"pong"`; M ephemeral senders ping a random listener per tick and log
-//! the round-trip latency. Everything runs in one process over the
-//! in-process loopback transport with the [`StubStore`] pair.
+//! `"pong"`; M pingers ping a random listener per tick and log the
+//! round-trip latency. By default pingers send as **named** targets
+//! `pong0`..`pong{M-1}`, claimed by view placement (all of them on this
+//! single node — validating the R-ID-4 domain-id `from` check and replies
+//! routed back to a placed `from` id, the mechanic a multi-node run
+//! shards by HRW). `--ephemeral` opts back into per-pinger ephemeral
+//! reply ids allocated via `ClusterNode::allocate` (DESIGN § 3.1).
+//! Everything runs in one process over the in-process loopback transport
+//! with the [`StubStore`] pair.
 
 use std::{
     process::ExitCode,
@@ -30,8 +36,17 @@ const PONG: &[u8] = b"pong";
 /// into the membership row.
 const LOOPBACK_ADDR: &str = "loopback";
 
+/// Named-mode pinger id prefix: pinger `m` sends as `pong{m}`.
+const PINGER_PREFIX: &str = "pong";
+
 fn ping_target(index: usize) -> TargetId {
     TargetId::new(format!("ping{index}").into_bytes())
+}
+
+/// Named-mode pinger id `pong{index}` — a domain id claimed by view
+/// placement (R-ID-4), never allocated.
+fn pinger_target(index: usize) -> TargetId {
+    TargetId::new(format!("{PINGER_PREFIX}{index}").into_bytes())
 }
 
 #[derive(Parser, Debug)]
@@ -44,9 +59,14 @@ struct Args {
     #[arg(short = 'n', long, default_value_t = 10)]
     listeners: usize,
 
-    /// number of ephemeral senders
+    /// number of pingers (senders): named pong0..pong{M-1} by default
     #[arg(short = 'm', long, default_value_t = 1)]
     senders: usize,
+
+    /// send from ephemeral reply ids (one `ClusterNode::allocate` per
+    /// pinger, held for the run) instead of the default named pingers
+    #[arg(long)]
+    ephemeral: bool,
 
     /// seconds between pings per sender
     #[arg(short, long, default_value_t = 1.0, value_name = "SECS")]
@@ -97,6 +117,10 @@ impl Target for PingListener {
 /// Create-or-refuse factory: activates exactly the targets
 /// `ping0`..`ping{N-1}` and refuses every other shape (DESIGN § 3.1 —
 /// foreign-shaped ids, including ephemeral ones, must not create state).
+/// The named pingers' `pongX` shape is refused on purpose: a pinger is a
+/// send-only identity — responses routed back to it correlate in the
+/// requester's pending-ask table and never dispatch to a mailbox, so
+/// there is nothing to activate.
 struct PingFactory {
     listeners: usize,
 }
@@ -118,33 +142,46 @@ impl Factory for PingFactory {
     }
 }
 
-/// Per-sender settings, moved into the sender task.
-struct SenderOpts {
-    index: usize,
+/// A pinger's send identity. Named mode (the default) carries the built
+/// domain id `pong{index}` — valid as a `from` party exactly while the
+/// node's view places it here (R-ID-4), nothing to hold. Ephemeral mode
+/// carries the allocated handle for the pinger's whole run (DESIGN § 3.1
+/// RAII).
+struct Pinger {
+    /// stdout/stderr label: `pong{index}` (named) or `sender {index}`
+    /// (ephemeral).
+    label: String,
+    /// The `from` party of every ask this pinger sends.
+    from: TargetId,
+    /// Ephemeral-mode reply id handle; `None` for named pingers. Dropping
+    /// it unregisters the id (§ 3.1) — it lives as long as the task.
+    _reply: Option<EphemeralTarget>,
+}
+
+/// Per-pinger settings, moved into the pinger task.
+struct PingerOpts {
+    pinger: Pinger,
     listeners: usize,
     interval: Duration,
     count: u64,
     timeout: Duration,
 }
 
-/// One ephemeral sender: allocate the reply id once (RAII for the whole
-/// run, DESIGN § 3.1), then ping a random listener per tick and log the
-/// round-trip latency (stdout) or the failure (stderr).
-async fn run_sender(
+/// One pinger: ping a random listener per tick and log the round-trip
+/// latency (stdout) or the failure (stderr), under the pinger's label.
+async fn run_pinger(
     node: Arc<ClusterNode>,
-    opts: SenderOpts,
+    opts: PingerOpts,
     sent: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
 ) {
-    let reply: EphemeralTarget = match node.allocate().await {
-        Ok(reply) => reply,
-        Err(err) => {
-            eprintln!("sender {}: allocate failed: {err}", opts.index);
-            failed.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    };
-    tracing::info!(sender = opts.index, reply = ?reply.id, "ephemeral reply id allocated");
+    // `_reply` stays bound until the fn ends: the ephemeral id's RAII
+    // lifetime is the pinger's whole run (§ 3.1).
+    let Pinger {
+        label,
+        from,
+        _reply,
+    } = opts.pinger;
 
     let client = node.client();
     let mut ticker = tokio::time::interval(opts.interval);
@@ -160,32 +197,26 @@ async fn run_sender(
         let target = ping_target(target_index);
         let started = Instant::now();
         match client
-            .ask_with(&reply.id, target, PING.to_vec())
+            .ask_with(&from, target, PING.to_vec())
             .timeout(opts.timeout)
             .await
         {
             Ok(pong) if pong == PONG => println!(
-                "seq {seq:>3}  sender {} → ping{target_index}: pong in {:.3} ms",
-                opts.index,
+                "seq {seq:>3}  {label} → ping{target_index}: pong in {:.3} ms",
                 started.elapsed().as_secs_f64() * 1e3
             ),
             Ok(other) => {
                 eprintln!(
-                    "seq {seq:>3}  sender {} → ping{target_index}: unexpected reply {other:?}, expected pong",
-                    opts.index
+                    "seq {seq:>3}  {label} → ping{target_index}: unexpected reply {other:?}, expected pong"
                 );
                 failed.fetch_add(1, Ordering::Relaxed);
             }
             Err(err) => {
-                eprintln!(
-                    "seq {seq:>3}  sender {} → ping{target_index}: no pong: {err}",
-                    opts.index
-                );
+                eprintln!("seq {seq:>3}  {label} → ping{target_index}: no pong: {err}");
                 failed.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
-    // The `reply` handle drops here: RAII unregister (DESIGN § 3.1).
 }
 
 #[tokio::main]
@@ -228,14 +259,74 @@ async fn main() -> ExitCode {
     };
     tracing::info!(node = %node.identity(), "node started");
 
+    // The pingers' `from` identities: named `pongX` ids claimed by
+    // placement (default), or allocated ephemeral ids (`--ephemeral`).
+    let pingers: Vec<Pinger> = if args.ephemeral {
+        let mut pingers = Vec::with_capacity(args.senders);
+        for index in 0..args.senders {
+            match node.allocate().await {
+                Ok(reply) => {
+                    tracing::info!(sender = index, reply = ?reply.id, "ephemeral reply id allocated");
+                    pingers.push(Pinger {
+                        label: format!("sender {index}"),
+                        from: reply.id.clone(),
+                        _reply: Some(reply),
+                    });
+                }
+                Err(err) => {
+                    eprintln!("sender {index}: allocate failed: {err}");
+                    node.shutdown().await;
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        pingers
+    } else {
+        // Named pingers: this node claims exactly the `pongX` ids its
+        // view places on it — the same placement test the client's
+        // `from`-hosting pre-flight applies (R-ID-4). The single-node
+        // stub view claims all of them; a multi-node run shards them by
+        // HRW and each node serves only its subset.
+        let view = node.view().await;
+        let me = node.identity();
+        let mut pingers = Vec::with_capacity(args.senders);
+        for index in 0..args.senders {
+            let id = pinger_target(index);
+            if view
+                .owner(&id)
+                .is_some_and(|owner| owner.node_id == me.node_id())
+            {
+                pingers.push(Pinger {
+                    label: format!("{PINGER_PREFIX}{index}"),
+                    from: id,
+                    _reply: None,
+                });
+            } else {
+                tracing::debug!(pinger = ?id, "not placed on this node; pinger not started");
+            }
+        }
+        tracing::info!(
+            claimed = pingers.len(),
+            senders = args.senders,
+            members = view.len(),
+            "named pingers claimed by view placement"
+        );
+        if pingers.is_empty() {
+            eprintln!("no `pongX` pinger id is placed on this node by the current view");
+            node.shutdown().await;
+            return ExitCode::FAILURE;
+        }
+        pingers
+    };
+
     let sent = Arc::new(AtomicU64::new(0));
     let failed = Arc::new(AtomicU64::new(0));
     let mut tasks = tokio::task::JoinSet::new();
-    for index in 0..args.senders {
-        tasks.spawn(run_sender(
+    for pinger in pingers {
+        tasks.spawn(run_pinger(
             Arc::clone(&node),
-            SenderOpts {
-                index,
+            PingerOpts {
+                pinger,
                 listeners: args.listeners,
                 interval: Duration::from_secs_f64(args.interval),
                 count: args.count,
@@ -247,7 +338,7 @@ async fn main() -> ExitCode {
     }
     while let Some(joined) = tasks.join_next().await {
         if let Err(err) = joined {
-            eprintln!("sender task failed: {err}");
+            eprintln!("pinger task failed: {err}");
             failed.fetch_add(1, Ordering::Relaxed);
         }
     }

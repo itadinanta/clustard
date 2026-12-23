@@ -11,7 +11,9 @@ Prove that the DESIGN § 15 module tree, once implemented, actually runs the
 core promise of the library:
 
 - named targets placed by HRW, activated lazily by their first message,
-- an ephemeral reply id allocated on request and used as the ask's `from`,
+- the ask's `from` party in both supported forms: a **named** pinger id
+  (`pongX`, hosted by view placement — the default) and an **ephemeral**
+  reply id allocated on request (`--ephemeral`),
 - a routed ask → target → ask-response round trip correlated by `msg_id`,
 - the loopback transport carrying real frames (encode → route → decode).
 
@@ -20,7 +22,8 @@ core promise of the library:
 | flag | default | meaning |
 |---|---|---|
 | `-n`, `--listeners <N>` | `10` | spawn N message listeners, each bound to the named target `ping0` … `ping{N-1}` |
-| `-m`, `--senders <M>` | `1` | spawn M ephemeral message senders |
+| `-m`, `--senders <M>` | `1` | spawn M message pingers (senders): named `pong0` … `pong{M-1}` by default |
+| `--ephemeral` | off | pingers send from ephemeral reply ids (`ClusterNode::allocate`, one per pinger, RAII for the run) instead of the named `pongX` ids |
 | `-i`, `--interval <SECS>` | `1.0` | each sender pings at this interval |
 | `-k`, `--count <K>` | `10` | total pings sent across all senders before terminating |
 | `--timeout <SECS>` | `2.0` | per-ask pong deadline |
@@ -36,22 +39,38 @@ ordinary placement). Any other payload is refused with a diagnostic
 first ping that arrives for their target (owner ruling 2026-12-22: lazy
 activation is the intended path — no warm-up). The factory refuses any
 target id not shaped `ping{i}` with `i < N` (DESIGN § 3.1: refuse
-foreign-shaped ids).
+foreign-shaped ids) — the pingers' `pongX` shape is refused too: pingers
+are send-only identities, nothing is delivered *to* them (see below).
 
-**Senders.** Each sender allocates one ephemeral target id (DESIGN § 3.1,
-`ClusterNode::allocate`), holds the RAII handle for its whole run, picks a
-random `pingX` on every interval tick, and `ask`s it `"ping"`. On a pong it
-logs the ping→pong round-trip latency to **stdout**; on timeout or any
-error it logs to **stderr** and counts a failure.
+**Pingers (`from` identities).** A pinger sends as one `from` id; two
+modes share the ping loop — pick a random `pingX` on every interval tick,
+`ask` it `"ping"`, log the pong latency to **stdout** or the
+timeout/error to **stderr** (counted as a failure):
+
+- **Named mode (default).** The pingers are the named targets `pong0` …
+  `pong{M-1}`: domain ids the app *builds* — no allocation. A node may
+  send as a domain id only while its view places that id on it (R-ID-4),
+  so at startup the app claims exactly the ids with
+  `view.owner(pongX) == self` and starts one pinger task per claimed id.
+  The single-node stub view claims all M ids; on a multi-node cluster
+  each node would serve only its HRW subset — the mechanic this mode
+  validates. Pingers are **send-only**: ask responses routed back to the
+  placed `pongX` id correlate in the requester's pending-ask table
+  (`msg_id`) and never touch the activation path, so no `pongX` target is
+  ever activated.
+- **Ephemeral mode (`--ephemeral`).** Each pinger allocates one ephemeral
+  target id (DESIGN § 3.1, `ClusterNode::allocate`) and holds the RAII
+  handle for its whole run.
 
 **Termination.** After K pings have been sent (shared counter across
-senders), senders stop, the ephemeral handles drop, the node shuts down
-gracefully (DESIGN § 11), and the process exits.
+pingers), the pingers stop, the ephemeral handles drop (ephemeral mode),
+the node shuts down gracefully (DESIGN § 11), and the process exits.
 
 ## Output
 
-- stdout, one line per successful round trip:
-  `seq <seq>  sender <m> → ping<i>: pong in <ms> ms`
+- stdout, one line per successful round trip (`<pinger>` is `pong<m>` in
+  named mode, `sender <m>` with `--ephemeral`):
+  `seq <seq>  <pinger> → ping<i>: pong in <ms> ms`
 - stderr, one line per failed send: `…: no pong: <error>` (or unexpected
   reply)
 - stdout, final summary: `<K> pings sent, <failed> failed`
@@ -74,11 +93,15 @@ gracefully (DESIGN § 11), and the process exits.
 Multi-node clusters, TCP/TLS transports, Postgres store, churn (member
 join/leave mid-run), `Ownership::Exclusive` + `MsgCtx.epoch`, fan-out,
 receiver forwarding, metrics. These belong to the later stages of DESIGN
-§ 18.
+§ 18. Named mode prefigures multi-node pinger sharding (each node claims
+its placement subset); the clustering ergonomics around it — e.g. only
+starting to ping once the topology has stabilized — are deliberately
+deferred to the multi-node spike with it.
 
 ## Running
 
 ```console
-$ cargo run --example ping                       # 10 listeners, 1 sender, 1 s, 10 pings
+$ cargo run --example ping                       # 10 listeners, 1 named pinger (pong0), 1 s, 10 pings
 $ cargo run --example ping -- -k 50 -i 0.1 -m 4 -n 8 --timeout 1 -vv
+$ cargo run --example ping -- --ephemeral -m 4   # ephemeral reply ids instead of pong0..pong3
 ```
