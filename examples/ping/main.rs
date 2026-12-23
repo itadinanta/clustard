@@ -4,7 +4,7 @@
 //! N named ping listeners (`ping0`..`ping{N-1}`) answer `"ping"` asks with
 //! `"pong"`; M pingers ping a random listener per tick and log the
 //! round-trip latency. By default pingers send as **named** targets
-//! `pong0`..`pong{M-1}`, claimed by view placement (all of them on this
+//! `pinger0`..`pinger{M-1}`, claimed by view placement (all of them on this
 //! single node — validating the R-ID-4 domain-id `from` check and replies
 //! routed back to a placed `from` id, the mechanic a multi-node run
 //! shards by HRW). `--ephemeral` opts back into per-pinger ephemeral
@@ -29,21 +29,29 @@ use clustard::{
 use rand::{RngExt as _, SeedableRng as _};
 
 /// The ask payload the listeners answer to.
-const PING: &[u8] = b"ping";
+const PING: &str = "ping";
 /// The ask response.
-const PONG: &[u8] = b"pong";
+const PONG: &str = "pong";
+/// The wire form of [`PING`].
+const PING_BYTES: &[u8] = PING.as_bytes();
+/// The wire form of [`PONG`].
+const PONG_BYTES: &[u8] = PONG.as_bytes();
+/// Listener id prefix: listener `n` is `ping{n}`. Shares its word with the
+/// payload by coincidence of the spike, not by protocol — distinct consts.
+const LISTENER_PREFIX: &str = "ping";
+/// Named-mode pinger id prefix: pinger `m` sends as `pinger{m}`.
+const PINGER_PREFIX: &str = "pinger";
+
 /// The loopback carrier ignores the address; the stub store only stamps it
 /// into the membership row.
 const LOOPBACK_ADDR: &str = "loopback";
 
-/// Named-mode pinger id prefix: pinger `m` sends as `pong{m}`.
-const PINGER_PREFIX: &str = "pong";
-
+/// Listener id `ping{index}`.
 fn ping_target(index: usize) -> TargetId {
-    TargetId::new(format!("ping{index}").into_bytes())
+    TargetId::new(format!("{LISTENER_PREFIX}{index}").into_bytes())
 }
 
-/// Named-mode pinger id `pong{index}` — a domain id claimed by view
+/// Named-mode pinger id `pinger{index}` — a domain id claimed by view
 /// placement (R-ID-4), never allocated.
 fn pinger_target(index: usize) -> TargetId {
     TargetId::new(format!("{PINGER_PREFIX}{index}").into_bytes())
@@ -59,7 +67,7 @@ struct Args {
     #[arg(short = 'n', long, default_value_t = 10)]
     listeners: usize,
 
-    /// number of pingers (senders): named pong0..pong{M-1} by default
+    /// number of pingers (senders): named pinger0..pinger{M-1} by default
     #[arg(short = 'm', long, default_value_t = 1)]
     senders: usize,
 
@@ -103,13 +111,13 @@ impl Target for PingListener {
     }
 
     async fn ask(self: Arc<Self>, _ctx: MsgCtx, payload: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
-        if payload == PING {
+        if payload == PING_BYTES {
             let n = self.handled.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::debug!(listener = %self.name, handled = n, "ping → pong");
-            Ok(PONG.to_vec())
+            tracing::debug!(listener = %self.name, handled = n, "{PING} → {PONG}");
+            Ok(PONG_BYTES.to_vec())
         } else {
             let got = String::from_utf8_lossy(&payload);
-            Err(format!("{}: expected ping, got {got:?}", self.name).into_bytes())
+            Err(format!("{}: expected {PING}, got {got:?}", self.name).into_bytes())
         }
     }
 }
@@ -117,7 +125,7 @@ impl Target for PingListener {
 /// Create-or-refuse factory: activates exactly the targets
 /// `ping0`..`ping{N-1}` and refuses every other shape (DESIGN § 3.1 —
 /// foreign-shaped ids, including ephemeral ones, must not create state).
-/// The named pingers' `pongX` shape is refused on purpose: a pinger is a
+/// The named pingers' `pingerX` shape is refused on purpose: a pinger is a
 /// send-only identity — responses routed back to it correlate in the
 /// requester's pending-ask table and never dispatch to a mailbox, so
 /// there is nothing to activate.
@@ -129,7 +137,7 @@ struct PingFactory {
 impl Factory for PingFactory {
     async fn activate(&self, target: TargetId) -> Option<Arc<dyn Target>> {
         let name = std::str::from_utf8(target.as_bytes()).ok()?;
-        let index: usize = name.strip_prefix("ping")?.parse().ok()?;
+        let index: usize = name.strip_prefix(LISTENER_PREFIX)?.parse().ok()?;
         if index >= self.listeners {
             tracing::debug!(target = ?target, "factory refuses ping index out of range");
             return None;
@@ -143,12 +151,12 @@ impl Factory for PingFactory {
 }
 
 /// A pinger's send identity. Named mode (the default) carries the built
-/// domain id `pong{index}` — valid as a `from` party exactly while the
+/// domain id `pinger{index}` — valid as a `from` party exactly while the
 /// node's view places it here (R-ID-4), nothing to hold. Ephemeral mode
 /// carries the allocated handle for the pinger's whole run (DESIGN § 3.1
 /// RAII).
 struct Pinger {
-    /// stdout/stderr label: `pong{index}` (named) or `sender {index}`
+    /// stdout/stderr label: `pinger{index}` (named) or `sender {index}`
     /// (ephemeral).
     label: String,
     /// The `from` party of every ask this pinger sends.
@@ -197,22 +205,24 @@ async fn run_pinger(
         let target = ping_target(target_index);
         let started = Instant::now();
         match client
-            .ask_with(&from, target, PING.to_vec())
+            .ask_with(&from, target, PING_BYTES.to_vec())
             .timeout(opts.timeout)
             .await
         {
-            Ok(pong) if pong == PONG => println!(
-                "seq {seq:>3}  {label} → ping{target_index}: pong in {:.3} ms",
+            Ok(pong) if pong == PONG_BYTES => println!(
+                "seq {seq:>3}  {label} → {LISTENER_PREFIX}{target_index}: {PONG} in {:.3} ms",
                 started.elapsed().as_secs_f64() * 1e3
             ),
             Ok(other) => {
                 eprintln!(
-                    "seq {seq:>3}  {label} → ping{target_index}: unexpected reply {other:?}, expected pong"
+                    "seq {seq:>3}  {label} → {LISTENER_PREFIX}{target_index}: unexpected reply {other:?}, expected {PONG}"
                 );
                 failed.fetch_add(1, Ordering::Relaxed);
             }
             Err(err) => {
-                eprintln!("seq {seq:>3}  {label} → ping{target_index}: no pong: {err}");
+                eprintln!(
+                    "seq {seq:>3}  {label} → {LISTENER_PREFIX}{target_index}: no {PONG}: {err}"
+                );
                 failed.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -259,7 +269,7 @@ async fn main() -> ExitCode {
     };
     tracing::info!(node = %node.identity(), "node started");
 
-    // The pingers' `from` identities: named `pongX` ids claimed by
+    // The pingers' `from` identities: named `pingerX` ids claimed by
     // placement (default), or allocated ephemeral ids (`--ephemeral`).
     let pingers: Vec<Pinger> = if args.ephemeral {
         let mut pingers = Vec::with_capacity(args.senders);
@@ -282,7 +292,7 @@ async fn main() -> ExitCode {
         }
         pingers
     } else {
-        // Named pingers: this node claims exactly the `pongX` ids its
+        // Named pingers: this node claims exactly the `pingerX` ids its
         // view places on it — the same placement test the client's
         // `from`-hosting pre-flight applies (R-ID-4). The single-node
         // stub view claims all of them; a multi-node run shards them by
@@ -312,7 +322,7 @@ async fn main() -> ExitCode {
             "named pingers claimed by view placement"
         );
         if pingers.is_empty() {
-            eprintln!("no `pongX` pinger id is placed on this node by the current view");
+            eprintln!("no named pinger id is placed on this node by the current view");
             node.shutdown().await;
             return ExitCode::FAILURE;
         }

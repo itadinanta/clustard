@@ -27,14 +27,14 @@ ClusterNode::builder()
   the DESIGN § 3.1 discipline that foreign-shaped ids (stale/spoofed
   ephemeral ids, junk) get `None` → `Nack(NotAccepted)`.
 - **Pingers = named ids (default) or ephemeral handles + `ask_with`.**
-  Named mode builds `pong0`…`pong{M-1}` and claims them by placement:
-  the startup filter `view.owner(pongX) == self` is the same test
+  Named mode builds `pinger0`…`pinger{M-1}` and claims them by placement:
+  the startup filter `view.owner(pingerX) == self` is the same test
   `Client::check_hosted` applies to domain-id `from` parties (R-ID-4) —
   the ephemeral path short-circuits it via the ephemeral registry, so
   named mode is what exercises the *view-placement* branch and the reply
   routing back to a placed domain id. Pingers are send-only: `Response`
   frames correlate in the pending-ask table and bypass the registry's
-  dispatch/activation path, so no `pongX` target is activated and the
+  dispatch/activation path, so no `pingerX` target is activated and the
   factory refuses the shape. Ephemeral mode (`--ephemeral`) is the
   original path: one `node.allocate()` per pinger, held (RAII) across the
   run. Either way every ping is
@@ -89,6 +89,13 @@ shutdown · § 12 config validation.
    what makes the loopback carrier a full codec exercise. A direct
    bypass (skip encode/dial for self-owned) is a later optimization, not a
    semantic change.
+
+## Performance anatomy
+
+`LATENCY.md` — per-hop breakdown of the ask round trip (sequence
+diagrams), the measured latency findings (post-activation speedup,
+burst quantization at `view_refresh_backoff`) and the ranked suspect
+list. Discovery notes land there as the investigation proceeds.
 
 ## Not validated by this spike
 
