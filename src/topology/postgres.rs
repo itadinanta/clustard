@@ -34,17 +34,14 @@ use std::{str::FromStr, time::Duration};
 use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use tokio_postgres::{NoTls, Row};
-use toml_edit::{DocumentMut, Item};
+use toml_edit::DocumentMut;
 
+use super::catalog::{QUERIES, catalog_err, render, template, validate_lowercase, validate_prefix};
 use crate::{
     core::{Error, NodeIdentity, Result, TargetId},
     mapping::{Epoch, LeaseStore},
     topology::{Member, MembershipStore},
 };
-
-/// The whole statement catalog, embedded at compile time (DESIGN § 15:
-/// `query/queries.toml` at the crate root).
-const QUERIES: &str = include_str!("../../query/queries.toml");
 
 /// The catalog section this store renders (a dotted table path).
 const CATALOG_SECTION: &str = "postgres.cluster";
@@ -134,7 +131,7 @@ impl Statements {
     /// Parses the embedded catalog, validates `schema` identifiers and
     /// renders every template (a leftover placeholder fails the build).
     fn build(schema: &ClusterSchema) -> Result<Self> {
-        validate_schema(&schema.schema)?;
+        validate_lowercase("schema", &schema.schema)?;
         if let Some(prefix) = &schema.prefix {
             validate_prefix(prefix)?;
         }
@@ -152,7 +149,12 @@ impl Statements {
             (VAR_MEMBERS_NAME, members_name.as_str()),
             (VAR_LEASES_NAME, leases_name.as_str()),
         ];
-        let statement = |key: &str| render(template(&document, "statements", key)?, &vars);
+        let statement = |key: &str| {
+            render(
+                template(&document, CATALOG_SECTION, "statements", key)?,
+                &vars,
+            )
+        };
         Ok(Self {
             member_upsert: statement(KEY_MEMBER_UPSERT)?,
             member_select_live: statement(KEY_MEMBER_SELECT_LIVE)?,
@@ -163,7 +165,7 @@ impl Statements {
             lease_release_all: statement(KEY_LEASE_RELEASE_ALL)?,
             ddl: DDL_KEYS
                 .iter()
-                .map(|key| render(template(&document, "ddl", key)?, &vars))
+                .map(|key| render(template(&document, CATALOG_SECTION, "ddl", key)?, &vars))
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -417,76 +419,6 @@ fn table_name(prefix: Option<&str>, name: &str) -> String {
         Some(prefix) => format!("{prefix}{name}"),
         None => name.to_string(),
     }
-}
-
-/// Rejects anything that is not a lowercase schema identifier
-/// (`[a-z][a-z0-9_]{0,47}`) — the catalog interpolates it unquoted, so
-/// only a known-safe shape may reach the server (ported from rnkr-rs).
-fn validate_schema(schema: &str) -> Result<()> {
-    let valid = !schema.is_empty()
-        && schema.len() <= 48
-        && schema.starts_with(|c: char| c.is_ascii_lowercase())
-        && schema
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if valid {
-        Ok(())
-    } else {
-        Err(invalid_identifier("schema", schema))
-    }
-}
-
-/// Rejects anything that is not a non-empty lowercase identifier fragment
-/// (`[a-z0-9_]+`), same rule as [`validate_schema`] minus the
-/// leading-letter requirement.
-fn validate_prefix(prefix: &str) -> Result<()> {
-    let valid = !prefix.is_empty()
-        && prefix
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if valid {
-        Ok(())
-    } else {
-        Err(invalid_identifier("table prefix", prefix))
-    }
-}
-
-fn invalid_identifier(kind: &str, value: &str) -> Error {
-    Error::Store(format!(
-        "query/queries.toml: invalid {kind} identifier `{value}`"
-    ))
-}
-
-/// `[<section>.<group>.<key>]` string value from the embedded catalog.
-fn template<'d>(document: &'d DocumentMut, group: &str, key: &str) -> Result<&'d str> {
-    let mut table = document.as_table();
-    for part in CATALOG_SECTION.split('.').chain(std::iter::once(group)) {
-        table = table.get(part).and_then(Item::as_table).ok_or_else(|| {
-            catalog_err(format!("section `{CATALOG_SECTION}.{group}` is missing"))
-        })?;
-    }
-    table
-        .get(key)
-        .and_then(Item::as_str)
-        .ok_or_else(|| catalog_err(format!("no statement at `{CATALOG_SECTION}.{group}.{key}`")))
-}
-
-/// Plain text substitution of the validated identifiers, then a leftover
-/// placeholder check: every `{…}` token in this catalog is ours, so any
-/// brace that survives means an unknown placeholder reached the server.
-fn render(sql: &str, vars: &[(&str, &str)]) -> Result<String> {
-    let mut sql = sql.to_string();
-    for (name, value) in vars {
-        sql = sql.replace(&format!("{{{name}}}"), value);
-    }
-    if sql.contains(['{', '}']) {
-        return Err(catalog_err(format!("unresolved placeholder in: {sql}")));
-    }
-    Ok(sql)
-}
-
-fn catalog_err(reason: impl std::fmt::Display) -> Error {
-    Error::Store(format!("query/queries.toml: {reason}"))
 }
 
 fn store_err(context: impl std::fmt::Display, err: impl std::fmt::Display) -> Error {

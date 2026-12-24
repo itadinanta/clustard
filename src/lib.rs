@@ -5,9 +5,10 @@
 //! and [`docs/REQUIREMENTS.md`](../docs/REQUIREMENTS.md) — they are the
 //! source of truth over the implementation. Stages 1–2 (DESIGN § 18)
 //! are implemented; the `benchmark` example (`cargo run --example benchmark -- ping`) runs
-//! the fabric end to end on one node. Stage 3's `PostgresStore`
-//! (feature `postgres`) implements both store traits against a live
-//! PostgreSQL catalog; `MemoryStore` (multi-node tests) stays `todo!()`.
+//! the fabric end to end on one node. Stage 3's backends implement both
+//! store traits against live databases: `PostgresStore` (feature
+//! `postgres`, DESIGN § 14) and `CassandraStore` (feature `cassandra`,
+//! DESIGN § 19); `MemoryStore` (multi-node tests) stays `todo!()`.
 //!
 //! The parties of messaging are **target ids, not nodes** (R-MSG-1):
 //! messages flow `from` → `target` as arbitrary binary payloads; nodes
@@ -22,7 +23,8 @@
 //! - [`topology`] — the cluster topology, the **node lease table**:
 //!   [`MembershipStore`] (liveness by store-side TTL) and the backend
 //!   types ([`StubStore`], `MemoryStore` behind feature `test-util`,
-//!   `PostgresStore` behind feature `postgres`).
+//!   `PostgresStore` behind feature `postgres`, `CassandraStore` behind
+//!   feature `cassandra`).
 //! - [`mapping`] — target → node: [`ClusterView`] pure rendezvous/HRW
 //!   placement (`owner(target) = argmax hash(member_name ‖ target bytes)`,
 //!   pinned seed + framing, content-hash change detection), plus the
@@ -67,6 +69,9 @@ pub use topology::{Member, MembershipStore, StubStore};
 
 #[cfg(feature = "test-util")]
 pub use topology::MemoryStore;
+
+#[cfg(feature = "cassandra")]
+pub use topology::{CassandraConfig, CassandraStore};
 
 #[cfg(feature = "postgres")]
 pub use topology::{ClusterSchema, PostgresStore};

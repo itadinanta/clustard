@@ -32,7 +32,7 @@ rnkr-rs is the reference adopter, not the design center.
 In scope: membership, placement, leases, binary peer transport, ask/tell
 between target ids, ephemeral target allocation, target activation
 (create-or-drop), per-target serialized dispatch, single-node degenerate
-mode, Postgres coordination store, in-memory test store.
+mode, Postgres and Cassandra coordination stores, in-memory test store.
 
 Not goals in v1 (each gets re-evaluation, § 15):
 
@@ -52,8 +52,6 @@ Not goals in v1 (each gets re-evaluation, § 15):
 - No gossip membership (SWIM/chitchat) — the DB-table model is inherited.
 - No lightweight non-member clients (a client that talks to the cluster
   without being a member with a routable reply identity).
-- No Cassandra store (rnkr-rs Stage 3 has not landed either; the trait seam
-  keeps it open).
 - No leader election, no distributed counters, no group membership beyond
   the member table.
 
@@ -335,9 +333,10 @@ Not goals in v1 (each gets re-evaluation, § 15):
   and single-flight, NACK →
   view-refresh → retry success, node-death reroute within ~membership
   TTL, busy-handler backpressure, response dedup.
-- **R-TST-4 [inherited]** Live-gated suite (`CLUSTARD_POSTGRES_TEST=1`)
-  against a local PostgreSQL 19 verifies the store (CAS semantics, TTL
-  expiry, epoch monotonicity, incarnation takeover) and a 3-node e2e.
+- **R-TST-4 [inherited]** Live-gated suites (`CLUSTARD_POSTGRES_TEST=1`
+  against PostgreSQL 19, `CLUSTARD_CASSANDRA_TEST=1` against Cassandra
+  5) verify the store (CAS semantics, TTL expiry, epoch monotonicity,
+  incarnation takeover) and a 3-node e2e.
 - **R-TST-5 [new]** Unit tests pin the HRW subset property (a target owned
   by X under view V stays owned by X under every subset view containing
   X) — it is the basis of reply routing to the sender's target id under

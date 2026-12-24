@@ -13,11 +13,20 @@ mod memory;
 #[cfg(feature = "postgres")]
 mod postgres;
 
+#[cfg(feature = "cassandra")]
+mod cassandra;
+
+#[cfg(any(feature = "postgres", feature = "cassandra"))]
+mod catalog;
+
 pub use membership::{Member, MembershipStore};
 pub use stub::StubStore;
 
 #[cfg(feature = "test-util")]
 pub use memory::MemoryStore;
+
+#[cfg(feature = "cassandra")]
+pub use cassandra::{CassandraConfig, CassandraStore};
 
 #[cfg(feature = "postgres")]
 pub use postgres::{ClusterSchema, PostgresStore};

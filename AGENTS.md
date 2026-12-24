@@ -14,7 +14,7 @@ goes to the git log.
 
 ## Status (as of 2026-12-24)
 
-- Single crate `clustard` v0.1.0, edition 2024, **one directory per
+- Single crate `clustard` v0.3.0, edition 2024, **one directory per
   module** (`core/`, `topology/`, `mapping/`, `serialization/`,
   `transport/`, `routing/`, `api/`), public API re-exported at the crate
   root. Stages 1–2 (DESIGN § 18) are implemented and green (coordination
@@ -27,7 +27,13 @@ goes to the git log.
   `tests/fabric_single_node.rs` (stub + loopback) reproduce the example's
   ping (named + ephemeral) and roundrobin behaviors as assertions,
   env-gated `CLUSTARD_POSTGRES_TEST=1` (dev PG via env, default port
-  15432). `MemoryStore` (feature `test-util`) is still `todo!()`.
+  15432). **`CassandraStore` landed the same day** (feature `cassandra`,
+  default; DESIGN § 19): scylla driver, row TTL + LWT CAS + durable
+  `lease_epoch` table, catalog section `cassandra.cluster`; live suites
+  `tests/cassandra_store.rs` + `tests/fabric_cassandra.rs`, env-gated
+  `CLUSTARD_CASSANDRA_TEST=1` (default `127.0.0.1:9042`). Backend
+  catalog mechanics shared in `topology/catalog.rs`. `MemoryStore`
+  (feature `test-util`) is still `todo!()`.
   Quality gates (`test`, `clippy --all-targets`, `fmt --check`, rustdoc
   `-D warnings`, both with and without default features) pass.
 - The design's two halves: Layer 1 (coordination core) is a **port** of
@@ -115,7 +121,9 @@ clarifications 2026-12-22, mechanics in DESIGN.md):
 2. Fabric: proto, transport, client ask/tell + ephemeral allocation,
    factory/activation + per-target dispatch; 3-node in-process
    integration suite on loopback TCP (MemoryStore).
-3. Postgres store + SQL catalog, live suite against compose PG 19.
+3. Postgres store + SQL catalog, live suite against compose PG 19;
+   Cassandra store (`cassandra.cluster` catalog), live suite against the
+   dev Cassandra 5 (both landed 2026-12-24).
 4. Exclusive-ownership lease policy (`MsgCtx.epoch`), hardening, rnkr-rs
    adoption spike.
 
@@ -134,9 +142,11 @@ clarifications 2026-12-22, mechanics in DESIGN.md):
   user-visible behavior and reports old → new + justification; the owner
   commits.
 - Rust edition 2024, stable toolchain.
-- SQL statements live in the catalog `query/queries.toml` (section
-  `postgres.cluster`), embedded with `include_str!` and rendered at
-  connect; no statement literals in store code.
+- SQL statements live in the catalog `query/queries.toml` (sections
+  `postgres.cluster`, `cassandra.cluster`), embedded with `include_str!`
+  and rendered at connect; no statement literals in store code. The
+  shared catalog mechanics (lookup, substitution, identifier validation)
+  live in `topology/catalog.rs`.
 - Binary codec is hand-rolled (DESIGN § 6); no serde, ever, in this crate.
 - Randomness in tests/benches: `rand` dev-dependency with deterministic
   `SmallRng::seed_from_u64(seed)` + unbiased helpers
@@ -145,7 +155,9 @@ clarifications 2026-12-22, mechanics in DESIGN.md):
   hand-rolled argv loops.
 - Quality gates: `cargo test`, `cargo clippy --all-targets`,
   `cargo fmt --check`, `RUSTDOCFLAGS=-D warnings cargo doc`. Live suites
-  env-gated: `CLUSTARD_POSTGRES_TEST=1` (port via env, default 15432).
+  env-gated: `CLUSTARD_POSTGRES_TEST=1` (port via env, default 15432),
+  `CLUSTARD_CASSANDRA_TEST=1` (`CLUSTARD_CASSANDRA_HOST`/`_PORT`,
+  default 127.0.0.1:9042).
 - Throwaway scripts/temp files go in `target/claude/workspace/<YYYYMMDD_hhmmss_iii>/`,
   not `/tmp`.
 - Web search: built-in `websearch` tool (exa) first; fall back to the
@@ -158,6 +170,11 @@ clarifications 2026-12-22, mechanics in DESIGN.md):
   `rnkr-rs_rnkr-postgres`. Reuse it (fresh schema per test run; clustard
   auto-creates its own schema); don't assume the volume's rnkr board data
   — cluster data there is expendable (owner-confirmed 2026-12-16).
+- **Dev Cassandra**: Apache Cassandra 5.0.9, workspace-local under
+  `../rnkr-rs/target/claude/workspace/20261130_001500_000/` (own JDK 17,
+  started via `run-cassandra.sh` there), listening on `127.0.0.1:9042`.
+  Data expendable; live suites auto-create a fresh keyspace per test and
+  drop it at the end.
 - **framebox** (deployment target, GitOps via `../iac` — Argo CD
   auto-sync + prune + selfHeal, every change through a git commit): k3s
   single node; registry `framebox:5000` (plain HTTP); CloudNativePG

@@ -212,8 +212,8 @@ trait LeaseStore { try_acquire(target, me, ttl) -> Option<Epoch>;
   for both modes), and a `MemoryStore` behind a `test-util` feature: a
   shared `Arc`-behind-Mutex pair of tables with the same CAS/expiry
   semantics, enabling multi-node integration tests with no external store.
-  MemoryStore is test-only; production seams stay Postgres (+ Cassandra
-  later via the same trait pair).
+  MemoryStore is test-only; production seams stay Postgres (§ 14) and
+  Cassandra (§ 19) via the same trait pair.
 
 ## 6. Wire protocol
 
@@ -697,7 +697,7 @@ Consequences:
   `503 + Retry-After`.
 - rnkr-rs Stage 3 (Cassandra stores) lands in clustard as a
   `CassandraStore` implementing the same trait pair (row TTL + LWT CAS)
-  rather than in rnkr-rs.
+  rather than in rnkr-rs. **Landed 2026-12-24** (§ 19).
 
 ## 17. Deferred / future
 
@@ -719,7 +719,6 @@ Consequences:
   response, not REST) and WebSocket tunneling — custom headers for
   out-of-band communication and authentication (owner note 2026-12-22;
   R-TRN-6, Q8 — the § 6 codec is carrier-agnostic by design).
-- Cassandra store (Stage 4+; rnkr-rs Stage 3 migrates here).
 - Gossip membership as an alternate `MembershipStore` implementation
   (the trait seam already allows it; ADR-0001 keeps it second-best).
 - QUIC / stream multiplexed transport.
@@ -741,12 +740,73 @@ Consequences:
    `tests/fabric_postgres.rs` (live PG, real TCP) and
    `tests/fabric_single_node.rs` (stub + loopback), both reproducing the
    `benchmark` example's ping (named + ephemeral) and roundrobin
-   behaviors as assertions.
+   behaviors as assertions. The Cassandra backend (§ 19) landed the
+   same day with its own live suites (`tests/cassandra_store.rs`,
+   `tests/fabric_cassandra.rs`, `CLUSTARD_CASSANDRA_TEST=1`).
 4. **Stage 4 — exclusive ownership + hardening**: `Ownership::Exclusive`,
    `MsgCtx.epoch`, lease-loss halt path, metrics/observability pass,
    rnkr-rs adoption spike behind a feature branch.
 
-## 19. References
+## 19. Cassandra coordination store
+
+**[verified-in-clustard 2026-12-24]** The second backend (§ 16's
+"Stage 3 lands here"): `CassandraStore` (feature `cassandra`, driver
+`scylla`) implements the same trait pair over one session; DDL
+auto-creates keyspace and tables (`IF NOT EXISTS`), statements live in
+the `cassandra.cluster` catalog section of `query/queries.toml`.
+Verified live on Apache Cassandra 5.0.9 (`tests/cassandra_store.rs`,
+`CLUSTARD_CASSANDRA_TEST=1`, fresh keyspace per test; three-node e2e in
+`tests/fabric_cassandra.rs`).
+
+```text
+members(node_id text PRIMARY KEY, boot_id text, address text)     -- TTL
+leases(target blob PRIMARY KEY, node_id text, boot_id text)       -- TTL
+lease_epoch(target blob PRIMARY KEY, epoch bigint)                -- durable
+```
+
+The epoch needs its **own no-TTL table**: a lease row vanishes with its
+TTL, and re-inserting would restart the lineage at 1 — so the Postgres
+"release expires but keeps the row" rule generalizes to "release deletes
+the row, never the lineage". The acquire winner bumps the lineage with a
+bounded LWT CAS loop (`SELECT`; missing ⇒ `INSERT epoch 1 IF NOT
+EXISTS`; present ⇒ `UPDATE SET epoch = e+1 IF epoch = e`).
+
+Verified behaviors (probe + live suite, all findings `[verified]`):
+
+- Liveness is the row TTL (`INSERT … USING TTL ?`, integer **seconds**;
+  sub-second TTLs round up, `0` means *never expire* and is never sent).
+  Expiry is the coordinator's clock — node clocks never enter the
+  protocol (R-MEM-1).
+- Cassandra TTLs are **per cell**: a renew must rewrite *every* non-PK
+  column in one `UPDATE … USING TTL ? SET …`, or untouched cells expire
+  first and split the row (verified: full rewrite outlives the original
+  TTL, partial does not).
+- Conditional writes (`IF …`) are LWTs; the result carries an
+  `[applied]` boolean and a **rejected** LWT additionally returns the
+  current values in unspecified column order (verified:
+  `[applied], target, boot_id, node_id`) — read them **by name**
+  (`column_specs()`), never by position. A rejected guarded `DELETE` of
+  an already-expired row may omit value columns entirely.
+- `try_acquire`: LWT `INSERT … IF NOT EXISTS USING TTL` ⇒ applied means
+  the row was absent (holder change): bump the durable epoch, then
+  re-check the holder row at **LOCAL_QUORUM** — the regular-read level
+  that intersects a just-committed LWT (a CL ONE read may miss it). A
+  bump whose lease is stolen mid-flight **burns** an epoch: harmless,
+  monotonicity is all fencing needs. Rejected acquire ⇒ compare the
+  returned holder pair by name: ours ⇒ LWT renew (`UPDATE USING TTL SET`
+  both cells) and report the current epoch; foreign ⇒ `None`.
+- `release_all` sweeps `SELECT target WHERE boot_id = ?` via a secondary
+  index, then guarded-deletes each. `CREATE INDEX` returns **before the
+  index is queryable** (`IndexNotAvailableException` on reads during the
+  build lag) — `connect` probes the index with a bounded retry.
+- Index names stay unqualified (CQL rejects a keyspace-qualified
+  `CREATE INDEX` name), same convention as the Postgres store's § 14.
+- `Consistency::One` via the session's default execution profile
+  (trusted-network posture, same rationale as rnkr-rs's Cassandra
+  backend); only the post-commit holder re-check overrides to
+  LOCAL_QUORUM.
+
+## 20. References
 
 - Parent ADR: `../../rnkr-rs/docs/adr/0001-cluster-architecture.md`
   (D1/D2-c/D4 + refinements, Q1–Q5).

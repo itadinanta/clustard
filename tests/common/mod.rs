@@ -16,7 +16,10 @@ use std::{
     time::Duration,
 };
 
-use clustard::{Client, ClusterNode, Config, EphemeralTarget, Factory, MsgCtx, Target, TargetId};
+use clustard::{
+    Client, ClusterNode, Config, EphemeralTarget, Factory, LeaseStore, MembershipStore, MsgCtx,
+    NodeIdentity, Target, TargetId,
+};
 use rand::{RngExt as _, SeedableRng as _};
 
 /// The ask payload the listeners answer to, and the response.
@@ -94,6 +97,49 @@ async fn view_sizes(nodes: &[Arc<ClusterNode>]) -> Vec<usize> {
         sizes.push(node.view().await.len());
     }
     sizes
+}
+
+/// Start one fabric node around an already-connected store: `addr` goes
+/// to the builder (the TCP peer listener it binds right after) and was
+/// the store's advertise address, so peers dial the real port.
+pub async fn build_node<S: MembershipStore + LeaseStore + 'static>(
+    store: Arc<S>,
+    name: &str,
+    addr: String,
+    factory: Arc<dyn Factory>,
+) -> Arc<ClusterNode> {
+    let membership: Arc<dyn MembershipStore> = store.clone();
+    let leases: Arc<dyn LeaseStore> = store;
+    ClusterNode::builder()
+        .identity(NodeIdentity::new(name))
+        .advertise_addr(addr)
+        .stores(membership, leases)
+        .factory(factory)
+        .config(test_config())
+        .start()
+        .await
+        .expect("node start")
+}
+
+/// The node whose current view hosts `target` — a node may only send as
+/// a `from` its view places on it (R-ID-4), so pingers and the kick run
+/// here, not arbitrarily.
+pub async fn host_of(nodes: &[Arc<ClusterNode>], target: &TargetId) -> Arc<ClusterNode> {
+    for node in nodes {
+        let view = node.view().await;
+        if let Some(owner) = view.owner(target)
+            && owner.node_id == node.identity().node_id()
+        {
+            return Arc::clone(node);
+        }
+    }
+    panic!(
+        "no node of {:?} places {target:?} on itself",
+        nodes
+            .iter()
+            .map(|n| n.identity().node_id())
+            .collect::<Vec<_>>()
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +477,17 @@ pub async fn kick(node: &Arc<ClusterNode>, run: &RingRun) -> bool {
 // both skip — pass — unless `CLUSTARD_POSTGRES_TEST=1`)
 // ---------------------------------------------------------------------------
 
+/// Reserve an ephemeral loopback TCP port: bind `:0`, read the port,
+/// release. The caller binds it for a node's peer listener right
+/// after (the membership row must carry the *real* port — `:0` would
+/// never be dialable by peers).
+pub async fn reserve_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve a loopback port");
+    listener.local_addr().expect("local addr").port()
+}
+
 /// Live-suite plumbing: env-gated dsn, unique fresh schemas, teardown and
 /// loopback port reservation. `CLUSTARD_POSTGRES_{HOST,PORT,DB,USER,
 /// PASSWORD}` override the dev defaults (`127.0.0.1:15432`, db/user/
@@ -511,15 +568,95 @@ pub mod pg {
             .await
             .expect("drop test schema");
     }
+}
 
-    /// Reserve an ephemeral loopback TCP port: bind `:0`, read the port,
-    /// release. The caller binds it for a node's peer listener right
-    /// after (the membership row must carry the *real* port — `:0` would
-    /// never be dialable by peers).
-    pub async fn reserve_port() -> u16 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+// ---------------------------------------------------------------------------
+// live Cassandra helpers (backend store suite + three-node fabric suite;
+// both skip — pass — unless `CLUSTARD_CASSANDRA_TEST=1`)
+// ---------------------------------------------------------------------------
+
+/// Live-suite plumbing: env-gated contact point, unique fresh keyspaces
+/// and teardown. `CLUSTARD_CASSANDRA_{HOST,PORT}` override the dev
+/// default (`127.0.0.1:9042`, the workspace-local Cassandra 5.0.x; its
+/// data is expendable). Cassandra TTLs are whole seconds, so the suites'
+/// short-TTL sleeps budget for the one-second floor.
+#[cfg(feature = "cassandra")]
+pub mod cassandra {
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use clustard::{CassandraConfig, CassandraStore};
+
+    /// Per-test unique keyspace counter (pid + clock + counter,
+    /// collision-free even across two test processes).
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// The contact point from the env defaults, or `None` (skip) without
+    /// `CLUSTARD_CASSANDRA_TEST`.
+    pub fn test_contact_point() -> Option<String> {
+        if std::env::var_os("CLUSTARD_CASSANDRA_TEST").is_none() {
+            eprintln!(
+                "skipping: set CLUSTARD_CASSANDRA_TEST=1 to run against a live Cassandra \
+                 (CLUSTARD_CASSANDRA_HOST/PORT override 127.0.0.1:9042)"
+            );
+            return None;
+        }
+        let var =
+            |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_string());
+        Some(format!(
+            "{}:{}",
+            var("CLUSTARD_CASSANDRA_HOST", "127.0.0.1"),
+            var("CLUSTARD_CASSANDRA_PORT", "9042"),
+        ))
+    }
+
+    /// A keyspace name unique to this test run (`clustard_test_<pid>_<nanos>_<n>`,
+    /// valid per the store's identifier rule).
+    pub fn fresh_keyspace() -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!(
+            "clustard_test_{}_{nanos}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// A store connected over `keyspace` (auto-creating it; the address
+    /// is stamped into this node's membership row).
+    pub async fn connect_store(
+        contact_point: &str,
+        keyspace: &str,
+        address: &str,
+    ) -> CassandraStore {
+        CassandraStore::connect(
+            CassandraConfig {
+                contact_points: vec![contact_point.to_string()],
+                keyspace: keyspace.to_string(),
+                prefix: None,
+                replication_factor: 1,
+            },
+            address,
+        )
+        .await
+        .expect("connect + ddl")
+    }
+
+    /// Teardown via a raw driver session (the store owns its session and
+    /// exposes no DDL surface).
+    pub async fn drop_keyspace(contact_point: &str, keyspace: &str) {
+        let session = scylla::client::session_builder::SessionBuilder::new()
+            .known_node(contact_point)
+            .build()
             .await
-            .expect("reserve a loopback port");
-        listener.local_addr().expect("local addr").port()
+            .expect("connect for cleanup");
+        session
+            .query_unpaged(format!("DROP KEYSPACE IF EXISTS {keyspace}"), ())
+            .await
+            .expect("drop test keyspace");
     }
 }

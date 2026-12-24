@@ -1,5 +1,5 @@
-# clustard statement catalog (DESIGN § 14). Embedded into the binary with
-# `include_str!` and parsed when a Postgres store connects — statements are
+# clustard statement catalog (DESIGN § 14, § 19). Embedded into the binary
+# with `include_str!` and parsed when a store connects — statements are
 # never read from disk at runtime. Parse-only `toml_edit`, no serde
 # (ADR-0003 spirit), same pattern as rnkr-rs `query/queries.toml`.
 #
@@ -113,3 +113,139 @@ CREATE INDEX IF NOT EXISTS {members_name}_expires ON {members} (expires_at)"""
 
 create_leases_holder_index = """
 CREATE INDEX IF NOT EXISTS {leases_name}_holder ON {leases} (node_id, boot_id)"""
+
+# --------------------------------------------------------------------------
+# Cassandra coordination store (DESIGN § 19), verified live on Apache
+# Cassandra 5.0.9 (live suite `tests/cassandra_store.rs`,
+# `CLUSTARD_CASSANDRA_TEST=1`).
+#
+# Liveness is the row TTL (`USING TTL ?`, integer seconds — Cassandra
+# truncates to seconds, so the store rounds sub-second TTLs up to 1; a
+# TTL of 0 would mean *never expire* and must never be sent). Liveness
+# stays store-side: expiry is the coordinator's clock, node clocks never
+# enter the protocol.
+#
+# Cassandra TTLs are **per cell**, so a renew must rewrite every non-PK
+# column in one `UPDATE … USING TTL ? SET …` (a partial rewrite lets the
+# untouched cells expire first); verified live: a renewed row outlives its
+# original TTL, an untouched one expires.
+#
+# Conditional writes (`IF …`) are LWTs: the result always carries an
+# `[applied]` boolean, and a *rejected* LWT additionally returns the
+# current values — in **unspecified column order** (verified:
+# `[applied], target, boot_id, node_id`), so the store reads them by
+# column name, never by position.
+#
+# The epoch lives in its own durable table with **no TTL**: a TTL-expired
+# lease row would otherwise restart the lineage at 1 (the release-keeps-
+# the-row rule generalized). The acquire winner bumps it with a LWT CAS
+# loop; burned epochs (a bump whose lease was stolen mid-flight) keep the
+# lineage monotonic, which is all fencing needs.
+# --------------------------------------------------------------------------
+
+[cassandra.cluster.statements]
+
+# Membership heartbeat: unconditional upsert, incarnation replaced in
+# place (same rule as Postgres), liveness delegated to the row TTL.
+member_upsert = """
+INSERT INTO {members} (node_id, boot_id, address)
+VALUES (?, ?, ?) USING TTL ?"""
+
+# Full-table read: expired rows are gone server-side, so no WHERE. A
+# coordinator-wide scan needs no ALLOW FILTERING (verified live); row
+# order is unspecified — the view sorts before hashing.
+member_select_all = """
+SELECT node_id, boot_id, address FROM {members}"""
+
+# Guarded by boot id (LWT): a drained old incarnation must not delete the
+# row its successor is heartbeating.
+member_leave = """
+DELETE FROM {members}
+WHERE node_id = ? IF boot_id = ?"""
+
+# Acquire: LWT insert-if-absent with the lease TTL. Applied ⇒ the row was
+# absent (fresh or expired) ⇒ holder change, so the caller bumps the
+# durable epoch. Rejected ⇒ the result carries the current holder columns
+# (read by name): ours ⇒ renew below, foreign ⇒ nothing.
+lease_acquire = """
+INSERT INTO {leases} (target, node_id, boot_id)
+VALUES (?, ?, ?) IF NOT EXISTS USING TTL ?"""
+
+# Post-bump holder re-check: executed at LOCAL_QUORUM, the regular-read
+# level that intersects a just-committed LWT (a CL ONE read may miss a
+# Paxos-committed mutation on a replica the quorum skipped).
+lease_holder_check = """
+SELECT node_id, boot_id FROM {leases} WHERE target = ?"""
+
+# Renew (also the self-renewal path of a rejected acquire): rewrites
+# **both** holder cells with a fresh TTL — per-cell TTL makes a partial
+# rewrite a liveness leak — and is LWT-guarded to the exact holder pair.
+lease_renew = """
+UPDATE {leases} USING TTL ? SET node_id = ?, boot_id = ?
+WHERE target = ? IF node_id = ? AND boot_id = ?"""
+
+# Release deletes the lease row: unlike Postgres there is no row to keep
+# — the epoch lineage lives in `{lease_epoch}`, which no statement here
+# ever deletes. Guarded to the exact holder pair.
+lease_release = """
+DELETE FROM {leases}
+WHERE target = ? IF node_id = ? AND boot_id = ?"""
+
+# Sweep list for release_all: the boot_id secondary index makes this a
+# targeted lookup, not a filtered scan.
+lease_targets_by_boot = """
+SELECT target FROM {leases}
+WHERE boot_id = ?"""
+
+lease_epoch_select = """
+SELECT epoch FROM {lease_epoch} WHERE target = ?"""
+
+# First grant: epoch 1. Rejected ⇒ the result carries the current epoch;
+# the CAS loop retries on that value.
+lease_epoch_init = """
+INSERT INTO {lease_epoch} (target, epoch)
+VALUES (?, 1) IF NOT EXISTS"""
+
+# Holder-change bump: CAS on the expected epoch. Rejected ⇒ the result
+# carries the current epoch for the retry.
+lease_epoch_bump = """
+UPDATE {lease_epoch} SET epoch = ?
+WHERE target = ? IF epoch = ?"""
+
+[cassandra.cluster.ddl]
+
+# SimpleStrategy replication: clustard's deployments are single-datacenter
+# (framebox k3s); NetworkTopologyStrategy is a config change, not a
+# schema-shape change.
+create_keyspace = """
+CREATE KEYSPACE IF NOT EXISTS {keyspace}
+WITH replication = {'class': 'SimpleStrategy', 'replication_factor': {replication_factor}}"""
+
+create_members = """
+CREATE TABLE IF NOT EXISTS {members} (
+    node_id text PRIMARY KEY,
+    boot_id text,
+    address text
+)"""
+
+create_leases = """
+CREATE TABLE IF NOT EXISTS {leases} (
+    target blob PRIMARY KEY,
+    node_id text,
+    boot_id text
+)"""
+
+# Durable epoch lineage: no TTL, never deleted (the release-keeps-the-row
+# rule of the Postgres store, expressed as its own table because lease
+# rows here vanish with their TTL).
+create_lease_epoch = """
+CREATE TABLE IF NOT EXISTS {lease_epoch} (
+    target blob PRIMARY KEY,
+    epoch bigint
+)"""
+
+# Boot-id index for the release_all sweep. Index names stay unqualified
+# (CREATE INDEX rejects a keyspace-qualified name); the index is briefly
+# not queryable after creation — the store probes it at connect.
+create_lease_boot_index = """
+CREATE INDEX IF NOT EXISTS {boot_index} ON {leases} (boot_id)"""

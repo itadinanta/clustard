@@ -17,17 +17,18 @@ mod common;
 
 use std::{sync::Arc, time::Duration};
 
-use clustard::{ClusterNode, Factory, LeaseStore, MembershipStore, NodeIdentity, TargetId};
+use clustard::{ClusterNode, Factory};
 use common::{
-    PingFactory, PingStats, RingFactory, RingRun, ephemeral_pinger, kick, named_pinger, pg,
-    ping_target, pinger_target, roundrobin_target, run_pinger, wait_for_cluster,
+    PingFactory, PingStats, RingFactory, RingRun, build_node, ephemeral_pinger, host_of, kick,
+    named_pinger, pg, ping_target, pinger_target, reserve_port, roundrobin_target, run_pinger,
+    wait_for_cluster,
 };
 
 const NODE_NAMES: [&str; 3] = ["node-1", "node-2", "node-3"];
 
 /// Start one node of the trio: a reserved loopback port goes to both the
-/// store (stamped into the membership row) and the builder (the TCP
-/// peer listener it binds right after), so peers dial the real port.
+/// store (stamped into the membership row) and the builder (the TCP peer
+/// listener it binds right after), so peers dial the real port.
 /// Sequential connects — the shared-schema DDL must not race.
 async fn start_node(
     dsn: &str,
@@ -35,20 +36,10 @@ async fn start_node(
     name: &str,
     factory: Arc<dyn Factory>,
 ) -> Arc<ClusterNode> {
-    let port = pg::reserve_port().await;
+    let port = reserve_port().await;
     let addr = format!("127.0.0.1:{port}");
     let store = Arc::new(pg::connect_store(dsn, schema, &addr).await);
-    let membership: Arc<dyn MembershipStore> = store.clone();
-    let leases: Arc<dyn LeaseStore> = store;
-    ClusterNode::builder()
-        .identity(NodeIdentity::new(name))
-        .advertise_addr(addr)
-        .stores(membership, leases)
-        .factory(factory)
-        .config(common::test_config())
-        .start()
-        .await
-        .expect("node start")
+    build_node(store, name, addr, factory).await
 }
 
 /// Start the trio on a fresh schema and wait until every view holds all
@@ -65,27 +56,6 @@ async fn start_trio(
     }
     wait_for_cluster(&nodes, 3, Duration::from_secs(10)).await;
     nodes
-}
-
-/// The node whose current view hosts `target` — a node may only send as
-/// a `from` its view places on it (R-ID-4), so pingers and the kick run
-/// here, not arbitrarily.
-async fn host_of(nodes: &[Arc<ClusterNode>], target: &TargetId) -> Arc<ClusterNode> {
-    for node in nodes {
-        let view = node.view().await;
-        if let Some(owner) = view.owner(target)
-            && owner.node_id == node.identity().node_id()
-        {
-            return Arc::clone(node);
-        }
-    }
-    panic!(
-        "no node of {:?} places {target:?} on itself",
-        nodes
-            .iter()
-            .map(|n| n.identity().node_id())
-            .collect::<Vec<_>>()
-    );
 }
 
 /// `benchmark ping` across three Postgres-backed nodes: every named

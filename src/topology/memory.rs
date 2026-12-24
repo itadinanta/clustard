@@ -5,8 +5,8 @@
 //! integration suite runs ≥ 3 real nodes with real loopback TCP and no
 //! external store (R-TST-3).
 //!
-//! Test-only: production seams stay Postgres (Stage 3) and Cassandra
-//! (later) via the same trait pair.
+//! Test-only: production seams stay Postgres (§ 14) and Cassandra
+//! (§ 19) via the same trait pair.
 
 #![allow(dead_code)] // scaffold: shared tables gain readers with the Stage 1 bodies.
 
