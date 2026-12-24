@@ -1,8 +1,10 @@
 //! `benchmark` — clustard spike/benchmark harness. Tracing init and the
 //! clap wiring live here; each benchmark is a subcommand in its own
-//! module (`ping`: SPECIFICATION.md + DESIGN.md in this directory).
+//! module (`ping`: SPECIFICATION.md + DESIGN.md in this directory;
+//! `roundrobin`: spec in its module docs).
 
 mod ping;
+mod roundrobin;
 
 use std::process::ExitCode;
 
@@ -26,6 +28,9 @@ struct Cli {
 enum Command {
     /// single-node ping/pong ask/tell spike (SPECIFICATION.md)
     Ping(ping::PingArgs),
+    /// single-node round-robin tell relay ring (module docs)
+    #[command(name = "roundrobin")]
+    RoundRobin(roundrobin::RoundRobinArgs),
 }
 
 #[tokio::main]
@@ -34,6 +39,7 @@ async fn main() -> ExitCode {
     init_tracing(cli.verbose);
     match cli.command {
         Command::Ping(args) => ping::run(args).await,
+        Command::RoundRobin(args) => roundrobin::run(args).await,
     }
 }
 
