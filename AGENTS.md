@@ -12,18 +12,24 @@ Q1–Q5 resolved).
 This file keeps **current state and constraints only**. Per-session history
 goes to the git log.
 
-## Status (as of 2026-12-22)
+## Status (as of 2026-12-24)
 
-- Cargo scaffold: single crate `clustard` v0.0.1, edition 2024. `src/`
-  holds the **full DESIGN § 15 module tree as stubs** — public types,
-  traits and signatures with invariant docs, every body `todo!()`
-  (`#[allow(dead_code)]` per file until the stage bodies land). Tree is
-  **one directory per module** (`core/`, `topology/`, `mapping/`,
-  `serialization/`, `transport/`, `routing/`, `api/`), public API
-  re-exported at the crate root. Quality gates (`test`,
-  `clippy --all-targets`, `fmt --check`, rustdoc `-D warnings`) pass on
-  the scaffold. **No concrete implementation yet.** Note: `Cargo.toml`
-  says 0.0.1 (this file previously claimed 0.1.0 — owner to settle).
+- Single crate `clustard` v0.1.0, edition 2024, **one directory per
+  module** (`core/`, `topology/`, `mapping/`, `serialization/`,
+  `transport/`, `routing/`, `api/`), public API re-exported at the crate
+  root. Stages 1–2 (DESIGN § 18) are implemented and green (coordination
+  core + ask/tell fabric; `benchmark` example runs ping/roundrobin on one
+  node over loopback). **Stage 3 landed 2026-12-24** (uncommitted, owner
+  to review): `PostgresStore` (feature `postgres`, default) implements
+  both store traits from the `query/queries.toml` catalog; live backend
+  suite `tests/postgres_store.rs` and three-node fabric suites
+  `tests/fabric_postgres.rs` (live PG, real TCP) /
+  `tests/fabric_single_node.rs` (stub + loopback) reproduce the example's
+  ping (named + ephemeral) and roundrobin behaviors as assertions,
+  env-gated `CLUSTARD_POSTGRES_TEST=1` (dev PG via env, default port
+  15432). `MemoryStore` (feature `test-util`) is still `todo!()`.
+  Quality gates (`test`, `clippy --all-targets`, `fmt --check`, rustdoc
+  `-D warnings`, both with and without default features) pass.
 - The design's two halves: Layer 1 (coordination core) is a **port** of
   verified rnkr-rs code (Stage 1–2, its tests green 2026-12-17); Layer 2
   (ask/tell fabric) is **proposed**, unverified until its tests exist —

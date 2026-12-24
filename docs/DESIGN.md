@@ -564,21 +564,41 @@ the only textual change is `target` as `bytea` instead of `board_key
 text`):
 
 - `heartbeat`: upsert on name, replacing boot id (incarnation takeover).
+  The row's `address` is the **store's own advertise address** (given at
+  `connect`, symmetric with `StubStore::new`) — it belongs to the process,
+  not the per-boot identity, so `NodeIdentity::address` never enters the
+  row.
 - `members_select`: `WHERE expires_at > now() ORDER BY node_id`.
 - `leave`: `DELETE … WHERE node_id = $1 AND boot_id = $2` (boot-guarded).
 - `acquire`: single `INSERT … ON CONFLICT (target) DO UPDATE … WHERE
   expired OR holder-pair … RETURNING epoch` (epoch bumps only on holder
-  change).
+  change; the `CASE` keeps the epoch on holder-identity self-renewal —
+  dropping it silently re-bumps epochs, caught live 2026-12-24).
 - `renew`: batched `UPDATE … WHERE holder-pair AND target = ANY($n)
-  RETURNING target` (returned = still held).
+  RETURNING target` (returned = still held; the bytea array binds as
+  `Vec<&[u8]>`).
 - `release`/`release_all`: `UPDATE … SET expires_at = now()` — expire,
   keep the row (epoch monotonicity).
 - TTL params: `$n::bigint * interval '1 millisecond'` (a bare `$n` infers
   `numeric` and breaks tokio-postgres `i64` serialization — the rnkr-rs
-  lesson).
+  lesson; and the bigint is **milliseconds** — a microsecond value with
+  a millisecond interval multiplies every TTL by 1000, caught live
+  2026-12-24).
 - SQL lives in the workspace-root catalog `query/queries.toml`
   (`[postgres.cluster]`, `statements` + `ddl`), embedded via `include_str!`
   and rendered at connect (the parent project's catalog convention).
+- DDL index names must stay **unqualified** — `CREATE INDEX` rejects a
+  schema-qualified *index* name (the `ON` target is qualified); the
+  catalog therefore renders `[prefix]members_expires` style names via
+  dedicated `{members_name}`/`{leases_name}` placeholders.
+
+**[verified-in-clustard 2026-12-24]**: the whole section above runs green
+against the dev PostgreSQL 19 in `tests/postgres_store.rs`
+(`CLUSTARD_POSTGRES_TEST=1`, fresh schema per test) — TTL expiry,
+boot-guarded leave, CAS epoch lineage, expiry steal, batched renew
+lost-row detection, release lineage, and arbitrary-binary `target`
+round-trips; plus the three-node e2e in `tests/fabric_postgres.rs`
+(three stores on one schema, real loopback TCP).
 
 ## 15. Crate layout
 
@@ -716,7 +736,12 @@ Consequences:
    it lands fully CI-testable with `MemoryStore`.
 3. **Stage 3 — Postgres store**: `topology/postgres.rs` + `query/queries.toml`
    catalog, live suite `CLUSTARD_POSTGRES_TEST=1` (CAS/expiry/epoch
-   semantics + 3-node e2e against compose PG 19).
+   semantics + 3-node e2e against compose PG 19). **Landed 2026-12-24**:
+   backend suite `tests/postgres_store.rs` + three-node fabric suites
+   `tests/fabric_postgres.rs` (live PG, real TCP) and
+   `tests/fabric_single_node.rs` (stub + loopback), both reproducing the
+   `benchmark` example's ping (named + ephemeral) and roundrobin
+   behaviors as assertions.
 4. **Stage 4 — exclusive ownership + hardening**: `Ownership::Exclusive`,
    `MsgCtx.epoch`, lease-loss halt path, metrics/observability pass,
    rnkr-rs adoption spike behind a feature branch.

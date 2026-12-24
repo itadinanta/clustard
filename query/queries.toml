@@ -1,0 +1,115 @@
+# clustard statement catalog (DESIGN § 14). Embedded into the binary with
+# `include_str!` and parsed when a Postgres store connects — statements are
+# never read from disk at runtime. Parse-only `toml_edit`, no serde
+# (ADR-0003 spirit), same pattern as rnkr-rs `query/queries.toml`.
+#
+# `{schema}`, `{members}` and `{leases}` are substituted with the validated
+# `ClusterSchema` identifiers at connect; a leftover placeholder is an
+# error, so no malformed statement reaches the server. Each `ddl` entry is
+# one statement (no trailing semicolon); the DDL is idempotent
+# (`IF NOT EXISTS`).
+#
+# Ported from rnkr-rs `[postgres.cluster]` with one generalization
+# (DESIGN § 14): the lease key is the opaque target blob
+# (`target bytea`), not a leaderboard `board_key text`. All expiry is
+# store-side (`now()`); node clocks never enter the protocol. The TTL
+# parameter is microseconds as `$n::bigint * interval '1 millisecond'` —
+# a bare `$n * interval ...` infers `numeric` and PostgreSQL has no bigint
+# cast for it (the parameter type must be pinned explicitly).
+#
+# rnkr's `lease_live_for_node` (WAL-recovery query) is deliberately absent:
+# no clustard trait method needs it.
+
+[postgres.cluster.statements]
+
+# Incarnation takeover is unconditional: a restart of the same name
+# replaces its own row (the new boot id is the point).
+member_upsert = """
+INSERT INTO {members} (node_id, boot_id, address, expires_at)
+VALUES ($1, $2, $3, now() + $4::bigint * interval '1 millisecond')
+ON CONFLICT (node_id) DO UPDATE SET
+    boot_id = EXCLUDED.boot_id,
+    address = EXCLUDED.address,
+    expires_at = EXCLUDED.expires_at"""
+
+# Liveness is the store-side TTL; the set can shrink without any write
+# (ADR-0001 D1 refinement). Ordered by node id: the content-hashed view
+# and HRW placement need deterministic input.
+member_select_live = """
+SELECT node_id, boot_id, address FROM {members}
+WHERE expires_at > now()
+ORDER BY node_id"""
+
+# Guarded by boot id: a drained old incarnation must not delete the row
+# its successor is heartbeating.
+member_leave = """
+DELETE FROM {members}
+WHERE node_id = $1 AND boot_id = $2"""
+
+# The single-statement CAS, verified live on PostgreSQL 19 in rnkr-rs:
+# self-renewal keeps the epoch (the CASE), a live foreign holder matches
+# zero rows, expiry or an incarnation change bumps the epoch.
+lease_try_acquire = """
+INSERT INTO {leases} (target, node_id, boot_id, epoch, expires_at)
+VALUES ($1, $2, $3, 1, now() + $4::bigint * interval '1 millisecond')
+ON CONFLICT (target) DO UPDATE SET
+    node_id = EXCLUDED.node_id,
+    boot_id = EXCLUDED.boot_id,
+    epoch = CASE
+        WHEN {leases}.boot_id = EXCLUDED.boot_id
+        THEN {leases}.epoch ELSE {leases}.epoch + 1
+    END,
+    expires_at = EXCLUDED.expires_at
+WHERE {leases}.expires_at <= now() OR {leases}.boot_id = EXCLUDED.boot_id
+RETURNING epoch"""
+
+# Batched renew: only rows still held by this exact holder are refreshed;
+# the returned set is what we still hold. `$4` is a bytea array.
+lease_renew = """
+UPDATE {leases}
+SET expires_at = now() + $3::bigint * interval '1 millisecond'
+WHERE node_id = $1 AND boot_id = $2 AND target = ANY($4)
+RETURNING target"""
+
+# Release expires the row but keeps it: deleting would restart the epoch
+# lineage at 1 and weaken fencing (§ 9.1, verified live in rnkr-rs).
+lease_release = """
+UPDATE {leases}
+SET expires_at = now()
+WHERE target = $1 AND node_id = $2 AND boot_id = $3"""
+
+# Crash/shutdown sweep: expire every row of this holder, keeping them.
+lease_release_all = """
+UPDATE {leases}
+SET expires_at = now()
+WHERE node_id = $1 AND boot_id = $2"""
+
+[postgres.cluster.ddl]
+
+create_schema = "CREATE SCHEMA IF NOT EXISTS {schema}"
+
+create_members = """
+CREATE TABLE IF NOT EXISTS {members} (
+    node_id text PRIMARY KEY,
+    boot_id text NOT NULL,
+    address text NOT NULL,
+    expires_at timestamptz NOT NULL
+)"""
+
+create_leases = """
+CREATE TABLE IF NOT EXISTS {leases} (
+    target bytea PRIMARY KEY,
+    node_id text NOT NULL,
+    boot_id text NOT NULL,
+    epoch bigint NOT NULL,
+    expires_at timestamptz NOT NULL
+)"""
+
+# Expiry sweep support (the live-set scan filters on this) and the
+# holder sweep for renew/release_all. Index names stay unqualified
+# (PostgreSQL derives their schema from the table).
+create_members_expiry_index = """
+CREATE INDEX IF NOT EXISTS {members_name}_expires ON {members} (expires_at)"""
+
+create_leases_holder_index = """
+CREATE INDEX IF NOT EXISTS {leases_name}_holder ON {leases} (node_id, boot_id)"""

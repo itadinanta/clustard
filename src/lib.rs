@@ -5,8 +5,9 @@
 //! and [`docs/REQUIREMENTS.md`](../docs/REQUIREMENTS.md) — they are the
 //! source of truth over the implementation. Stages 1–2 (DESIGN § 18)
 //! are implemented; the `benchmark` example (`cargo run --example benchmark -- ping`) runs
-//! the fabric end to end on one node. `MemoryStore` (multi-node tests)
-//! and `PostgresStore` (Stage 3) stay `todo!()`.
+//! the fabric end to end on one node. Stage 3's `PostgresStore`
+//! (feature `postgres`) implements both store traits against a live
+//! PostgreSQL catalog; `MemoryStore` (multi-node tests) stays `todo!()`.
 //!
 //! The parties of messaging are **target ids, not nodes** (R-MSG-1):
 //! messages flow `from` → `target` as arbitrary binary payloads; nodes
@@ -21,7 +22,7 @@
 //! - [`topology`] — the cluster topology, the **node lease table**:
 //!   [`MembershipStore`] (liveness by store-side TTL) and the backend
 //!   types ([`StubStore`], `MemoryStore` behind feature `test-util`,
-//!   `PostgresStore` behind feature `postgres`, Stage 3).
+//!   `PostgresStore` behind feature `postgres`).
 //! - [`mapping`] — target → node: [`ClusterView`] pure rendezvous/HRW
 //!   placement (`owner(target) = argmax hash(member_name ‖ target bytes)`,
 //!   pinned seed + framing, content-hash change detection), plus the

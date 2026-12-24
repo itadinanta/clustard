@@ -1,20 +1,25 @@
 [package]
 name = "clustard"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [features]
 default = ["postgres"]
-# Postgres coordination store (DESIGN § 14). Stubbed scaffold; the driver
-# deps (deadpool-postgres, tokio-postgres, rustls/ring) land with Stage 3.
-postgres = []
+# Postgres coordination store (DESIGN § 14): the driver deps plus the
+# serde-free catalog parser (`toml_edit`, parse-only — ADR-0003 spirit).
+postgres = ["dep:deadpool-postgres", "dep:tokio-postgres", "dep:toml_edit"]
 # Shared in-process store pair for multi-node tests (DESIGN § 5).
 test-util = []
 
 [dependencies]
 async-trait = "0.1.92"
+deadpool-postgres = { version = "0.14", optional = true }
 thiserror = "2.0.21"
 tokio = { version = "1.55.0", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+tokio-postgres = { version = "0.7", optional = true }
+toml_edit = { version = "0.25", default-features = false, features = [
+  "parse",
+], optional = true }
 tracing = "0.1.45"
 twox-hash = "2.1.5"
 uuid = { version = "1.29.3", features = ["v4"] }
