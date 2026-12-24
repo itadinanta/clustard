@@ -61,7 +61,7 @@ sequenceDiagram
     participant X as loopback duplex (64 KiB)
     participant R as accept reader task
     participant G as registry live-map (tokio Mutex)
-    participant B as mailbox task pingX
+    participant B as mailbox task pingeeX
     participant H as handler task (spawned per message)
     participant T as answer task (spawned per ask)
     participant S as reply-routing task
@@ -108,7 +108,7 @@ parallelism) **[hypothesis]**.
 
 ## Diagram 2 — cold path: first message to a fresh target
 
-Why the first ping to each `pingX` is slower **[code]**: `dispatch` holds
+Why the first ping to each `pingeeX` is slower **[code]**: `dispatch` holds
 the **global** `live` mutex across `factory.activate` (coarse
 single-flight, `src/routing/registry.rs`) — while one target activates,
 every other inbound frame on every connection queues behind the same
@@ -127,7 +127,7 @@ sequenceDiagram
     R->>G: dispatch: lock live
     G->>G: miss, permit try_acquire (max_concurrent_activations)
     Note over G,R: the live lock is HELD across activate
-    G->>F: factory.activate(pingX) under activation_timeout
+    G->>F: factory.activate(pingeeX) under activation_timeout
     O--xG: every other dispatch waits here (convoy)
     F-->>G: Some(handler)
     G->>G: spawn mailbox task, insert entry, unlock

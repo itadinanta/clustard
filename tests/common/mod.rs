@@ -25,8 +25,9 @@ use rand::{RngExt as _, SeedableRng as _};
 /// The ask payload the listeners answer to, and the answer.
 pub const PING_BYTES: &[u8] = b"ping";
 pub const PONG_BYTES: &[u8] = b"pong";
-/// Listener id prefix: listener `n` is `ping{n}`.
-pub const LISTENER_PREFIX: &str = "ping";
+/// Listener id prefix: listener `n` is `pingee{n}` (distinct from the
+/// [`PING_BYTES`] payload word).
+pub const LISTENER_PREFIX: &str = "pingee";
 /// Named pinger id prefix: pinger `m` sends as `pinger{m}`.
 pub const PINGER_PREFIX: &str = "pinger";
 /// The token payload word: a ring token is `hello {seq}`.
@@ -34,7 +35,7 @@ pub const HELLO: &str = "hello";
 /// Ring target id prefix: target `n` is `roundrobin{n}`.
 pub const TARGET_PREFIX: &str = "roundrobin";
 
-/// Listener id `ping{index}`.
+/// Listener id `pingee{index}`.
 pub fn ping_target(index: usize) -> TargetId {
     TargetId::new(format!("{LISTENER_PREFIX}{index}").into_bytes())
 }
@@ -146,7 +147,7 @@ pub async fn host_of(nodes: &[Arc<ClusterNode>], target: &TargetId) -> Arc<Clust
 // ping scenario (example: `benchmark ping`)
 // ---------------------------------------------------------------------------
 
-/// Create-or-refuse factory: activates exactly `ping0`..`ping{N-1}` and
+/// Create-or-refuse factory: activates exactly `pingee0`..`pingee{N-1}` and
 /// refuses every other shape (DESIGN § 3.1 — ephemeral and foreign ids
 /// must not create listener state). `pingerX` is refused on purpose: a
 /// pinger is send-only; replies correlate in the requester's pending-ask

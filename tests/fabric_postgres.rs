@@ -60,7 +60,7 @@ async fn start_trio(
 
 /// `benchmark ping` across three Postgres-backed nodes: every named
 /// pinger runs on the node its id hashes to, asks cross the wire to the
-/// HRW owner of `pingX`, and every reply is `pong` — including replies
+/// HRW owner of `pingeeX`, and every reply is `pong` — including replies
 /// routed back to the pinger's home node by ordinary placement.
 #[tokio::test]
 async fn ping_named_three_nodes() {

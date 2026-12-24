@@ -1,7 +1,7 @@
 //! `ping` — the `benchmark` harness's single-node ask/tell spike
 //! (SPECIFICATION.md + DESIGN.md in this directory).
 //!
-//! N named ping listeners (`ping0`..`ping{N-1}`) answer `"ping"` asks with
+//! N named ping listeners (`pingee0`..`pingee{N-1}`) answer `"ping"` asks with
 //! `"pong"`; M pingers ping a random listener per tick and log the
 //! round-trip latency. By default pingers send as **named** targets
 //! `pinger0`..`pinger{M-1}`, claimed by view placement (all of them on this
@@ -36,9 +36,9 @@ const PONG: &str = "pong";
 const PING_BYTES: &[u8] = PING.as_bytes();
 /// The wire form of [`PONG`].
 const PONG_BYTES: &[u8] = PONG.as_bytes();
-/// Listener id prefix: listener `n` is `ping{n}`. Shares its word with the
-/// payload by coincidence of the spike, not by protocol — distinct consts.
-const LISTENER_PREFIX: &str = "ping";
+/// Listener id prefix: listener `n` is `pingee{n}`, distinct from the
+/// [`PING`] payload word.
+const LISTENER_PREFIX: &str = "pingee";
 /// Named-mode pinger id prefix: pinger `m` sends as `pinger{m}`.
 const PINGER_PREFIX: &str = "pinger";
 
@@ -46,7 +46,7 @@ const PINGER_PREFIX: &str = "pinger";
 /// into the membership row.
 const LOOPBACK_ADDR: &str = "loopback";
 
-/// Listener id `ping{index}`.
+/// Listener id `pingee{index}`.
 fn ping_target(index: usize) -> TargetId {
     TargetId::new(format!("{LISTENER_PREFIX}{index}").into_bytes())
 }
@@ -60,7 +60,7 @@ fn pinger_target(index: usize) -> TargetId {
 /// Options for the `ping` subcommand.
 #[derive(Args, Debug)]
 pub(super) struct PingArgs {
-    /// number of named listeners: ping0..ping{N-1}
+    /// number of named listeners: pingee0..pingee{N-1}
     #[arg(short = 'n', long, default_value_t = 10)]
     listeners: usize,
 
@@ -133,7 +133,7 @@ impl Target for PingListener {
 }
 
 /// Create-or-refuse factory: activates exactly the targets
-/// `ping0`..`ping{N-1}` and refuses every other shape (DESIGN § 3.1 —
+/// `pingee0`..`pingee{N-1}` and refuses every other shape (DESIGN § 3.1 —
 /// foreign-shaped ids, including ephemeral ones, must not create state).
 /// The named pingers' `pingerX` shape is refused on purpose: a pinger is a
 /// send-only identity — answers routed back to it correlate in the
@@ -149,7 +149,7 @@ impl Factory for PingFactory {
         let name = std::str::from_utf8(target.as_bytes()).ok()?;
         let index: usize = name.strip_prefix(LISTENER_PREFIX)?.parse().ok()?;
         if index >= self.listeners {
-            tracing::debug!(target = ?target, "factory refuses ping index out of range");
+            tracing::debug!(target = ?target, "factory refuses listener index out of range");
             return None;
         }
         tracing::info!(listener = %name, "activating ping listener");

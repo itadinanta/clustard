@@ -23,7 +23,7 @@ core promise of the library:
 
 | flag | default | meaning |
 |---|---|---|
-| `-n`, `--listeners <N>` | `10` | spawn N message listeners, each bound to the named target `ping0` … `ping{N-1}` |
+| `-n`, `--listeners <N>` | `10` | spawn N message listeners, each bound to the named target `pingee0` … `pingee{N-1}` |
 | `-m`, `--senders <M>` | `1` | spawn M message pingers (senders): named `pinger0` … `pinger{M-1}` by default |
 | `--ephemeral` | off | pingers send from ephemeral reply ids (`ClusterNode::allocate`, one per pinger, RAII for the run) instead of the named `pingerX` ids |
 | `-i`, `--interval <SECS>` | `1.0` | each sender pings at this interval |
@@ -42,12 +42,12 @@ ordinary placement). Any other payload is refused with a diagnostic
 (surfaces as `Error::Remote`). Listeners are **activated lazily** by the
 first ping that arrives for their target (owner ruling 2026-12-22: lazy
 activation is the intended path — no warm-up). The factory refuses any
-target id not shaped `ping{i}` with `i < N` (DESIGN § 3.1: refuse
+target id not shaped `pingee{i}` with `i < N` (DESIGN § 3.1: refuse
 foreign-shaped ids) — the pingers' `pingerX` shape is refused too: pingers
 are send-only identities, nothing is delivered *to* them (see below).
 
 **Pingers (`from` identities).** A pinger sends as one `from` id; two
-modes share the ping loop — pick a random `pingX` on every interval tick,
+modes share the ping loop — pick a random `pingeeX` on every interval tick,
 `ask` it `"ping"`, log the pong latency to **stdout** or the
 timeout/error to **stderr** (counted as a failure):
 
@@ -74,7 +74,7 @@ the node shuts down gracefully (DESIGN § 11), and the process exits.
 
 - stdout, one line per successful round trip (`<pinger>` is `pinger<m>` in
   named mode, `sender <m>` with `--ephemeral`):
-  `seq <seq>  <pinger> → ping<i>: pong in <ms> ms`
+  `seq <seq>  <pinger> → pingee<i>: pong in <ms> ms`
 - stderr, one line per failed send: `…: no pong: <error>` (or unexpected
   reply)
 - stdout, final summary: `<K> pings sent, <failed> failed`

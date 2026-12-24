@@ -23,7 +23,7 @@ ClusterNode::builder()
   node's registry (DESIGN § 9.1) gives it the bounded mailbox and the
   single-writer task; activation happens on the first routed ask, through
   `PingFactory::activate`.
-- **Factory refusal.** Only the exact shape `ping{i}`, `i < N`, activates —
+- **Factory refusal.** Only the exact shape `pingee{i}`, `i < N`, activates —
   the DESIGN § 3.1 discipline that foreign-shaped ids (stale/spoofed
   ephemeral ids, junk) get `None` → `Nack(NotAccepted)`.
 - **Pingers = named ids (default) or ephemeral handles + `ask_with`.**
@@ -38,7 +38,7 @@ ClusterNode::builder()
   factory refuses the shape. Ephemeral mode (`--ephemeral`) is the
   original path: one `node.allocate()` per pinger, held (RAII) across the
   run. Either way every ping is
-  `client.ask_with(&from, pingX, b"ping").timeout(d)`; the pending-ask
+  `client.ask_with(&from, pingeeX, b"ping").timeout(d)`; the pending-ask
   table on this node correlates the `(from, msg_id)` round trip; latency
   is `Instant` before/after the await.
 - **Loopback transport.** `LoopbackTransport` implements the crate-internal
