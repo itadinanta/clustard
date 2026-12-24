@@ -14,10 +14,10 @@ D3's role for new users.
 **Spike verification (2026-12-23).** `examples/benchmark` ran the ask/tell
 fabric end to end on one node (loopback carrier, `StubStore`, lazy
 activation): § 3.1 ephemeral allocation, § 4 placement, § 6 codec over a
-live stream (the `Response` body grammar — `from, target, status, payload`
+live stream (the `Answer` body grammar — `from, target, status, payload`
 — is now pinned by round-trip and incremental-framing tests in
 `serialization/codec.rs`), § 7 send + receive paths including the routed
-`Response`, § 8 handshake, § 9.1 activation + per-target mailbox, § 11
+`Answer`, § 8 handshake, § 9.1 activation + per-target mailbox, § 11
 start/shutdown, § 12 validation (50/50 pings, 0 failures). Status stays
 **[proposed]** — single-node coverage only; multi-node churn, the TCP
 carrier and Postgres remain untested. Implementation deviations from the
@@ -54,7 +54,7 @@ clustard is a library, not a service. One crate:
   the pure HRW `ClusterView`, the node poll loop.
 - **Layer 2 — fabric** (new): a framed binary protocol over TCP between
   cluster members, and the **ask/tell** client with delivery retries,
-  NACK handling and correlated responses.
+  NACK handling and correlated answers.
 - **Layer 3 — application seam** (new): an activation **factory** plus
   per-target actor instances with tell/ask; clustard activates the target
   (create-or-drop, § 9.1) and delivers messages for the targets the
@@ -90,7 +90,7 @@ party.
 **Reply addressing** (R-MSG-3): every message carries its sender's target
 id (`from`), and a node originates messages only as a target it hosts
 (R-ID-4) — so the `from` id's HRW owner *is* the sending node, and an
-ask's response, routed by the ordinary placement rules, arrives back at
+ask's answer, routed by the ordinary placement rules, arrives back at
 the requester. Two ways to be a valid `from`: a domain target the view
 places here, or an allocated ephemeral id (§ 3.1). The uniform send-time
 check is `view.owner(from) == self` (§ 7) — allocated ids pass it by
@@ -225,7 +225,7 @@ over an abstract duplex byte stream, not over a socket type. The split is
 already visible in the type table: the preamble (`Hello`) and the
 connection-local frames (`Ack`/`Nack`) map onto a carrier's own
 connection or request/response mechanics, while the routed frames
-(`Tell`/`Ask`/`Response`) are self-contained. A **raw-HTTP** carrier
+(`Tell`/`Ask`/`Answer`) are self-contained. A **raw-HTTP** carrier
 (one frame exchange per request/response — not REST) or a **WebSocket**
 binary-frame tunnel (owner note 2026-12-22, Q8) can therefore reuse this
 codec unchanged; carrier headers stay reserved for out-of-band metadata
@@ -247,21 +247,24 @@ blob16  := len u16 | bytes        blob32 := len u32 | bytes
 | 5 | Nack | reason u8, hint blob16 (believed owner node name, may be empty) | no (connection-local) |
 | 6 | Tell | from blob16, target blob16, payload blob32 | yes |
 | 7 | Ask | from blob16, target blob16, payload blob32 | yes |
-| 8 | Response | from blob16 (= the request's target), target blob16 (= the request's from), status u8, payload blob32 | yes |
+| 8 | Answer | from blob16 (= the request's target), target blob16 (= the request's from), status u8, payload blob32 | yes |
 
 - **Routed frames** carry the `from` party and the target that placement
   decides on; the receiver applies the ownership check + discard rule
-  (§ 7). **Response is a routed frame**, not a connection-local reply —
+  (§ 7). **Answer is a routed frame**, not a connection-local reply —
   this is R-MSG-3's "reply to the sender's target id" made literal; the
   alternative (respond on the inbound connection) was rejected because it
   couples correctness to connection lifetime and breaks the symmetric
   routing model.
+- Type 8 is named **Answer**, pairing with Ask (owner ruling 2026-12-24,
+  formerly `Response`): a naming change only — the wire type code 8 and
+  the body grammar are unchanged.
 - Ask has **no separate reply_to field**: `from` *is* the reply
   destination (R-MSG-3, R-ID-4). The send-side check
   `view.owner(from) == self` makes every legal sender reachable for
   replies with no special case.
 - `msg_id` is chosen by the requester of the exchange and echoed by Ack /
-  Nack / Response; pending-ask correlation is `(from target, msg_id)` —
+  Nack / Answer; pending-ask correlation is `(from target, msg_id)` —
   the table lives on the node hosting the `from` id; requesters pick ids
   uniquely per incarnation (atomic counter seeded from a boot random).
 - Nack reasons: `NotOwner`, `Busy`, `NotAccepted` (shutdown/malformed/
@@ -288,7 +291,7 @@ its clients are external; here the sender *is* the library and can retry.
 2. Ensure the peer connection (dial lazily with connect timeout); encode
    frame; write to the peer's bounded outbound queue (R-MSG-8 backpressure
    on our side too).
-3. Tell: await `Ack`; Ask: await `Response` **or** a connection-local
+3. Tell: await `Ack`; Ask: await `Answer` **or** a connection-local
    `Nack`. On `Nack(NotOwner)`/`Nack(Busy)`/timeout/connect-failure:
    refresh the view (await the next poll or force one), recompute the
    owner, retry — up to the attempt budget with the configured backoff.
@@ -328,16 +331,16 @@ from peers always traverse a connection.
    activated target's mailbox — success now means the application took
    responsibility (R-MSG-4, R-PLC-12). Crash after that point is
    durability, out of scope (§ 17).
-5. **Ask**: the target's result becomes a `Response` frame routed to the
+5. **Ask**: the target's result becomes an `Answer` frame routed to the
    request's `from` — i.e. the responder sends through the send path
    (§ 7 send) with its own retry budget; the requester correlates by
-   `(from, msg_id)`. Handler error → `Response(status=Error,
+   `(from, msg_id)`. Handler error → `Answer(status=Error,
    payload=diagnostic bytes)`; handler panic → status Error (the task is
    isolated; the target re-activates on the next message, § 9.1).
-6. **Response**: pending table lookup by `(target(=request's from),
-   msg_id)` — unknown/expired → discard quietly (late response, R-MSG-7;
-   duplicate response; a reply to a rescheduled ephemeral id lands here
-   too, R-PLC-10). Known → resolve the waiter's `oneshot`; first response
+6. **Answer**: pending table lookup by `(target(=request's from),
+   msg_id)` — unknown/expired → discard quietly (late answer, R-MSG-7;
+   duplicate answer; a reply to a rescheduled ephemeral id lands here
+   too, R-PLC-10). Known → resolve the waiter's `oneshot`; first answer
    wins, later duplicates discarded (R-MSG-6).
 
 **Delivery semantics, stated exactly** (R-MSG-4/6):
@@ -392,7 +395,7 @@ pub trait Factory: Send + Sync + 'static {
 #[async_trait]
 pub trait Target: Send + Sync + 'static {
     async fn tell(self: Arc<Self>, ctx: MsgCtx, payload: Vec<u8>);
-    /// Err payload = diagnostic bytes carried in Response(status=Error).
+    /// Err payload = diagnostic bytes carried in Answer(status=Error).
     async fn ask(self: Arc<Self>, ctx: MsgCtx, payload: Vec<u8>) -> Result<Vec<u8>, Vec<u8>>;
 }
 
@@ -528,7 +531,7 @@ enum Error {
   NoView,               // no live member set yet (or store unreachable)
   Unreachable(String),  // peer connect/write failed
   PlacementExhausted,   // retries used up; view never agreed on a reachable owner
-  Timeout,              // ask: response deadline; tell: ack deadline
+  Timeout,              // ask: answer deadline; tell: ack deadline
   Busy,                 // mailbox / pending slot full after retries
   NotAccepted,          // receiver's app refused (shutdown, malformed,
                         // version, size, activation returned None)
@@ -672,8 +675,8 @@ shape so `activate` can refuse foreign ids (§ 3.1).
    `factory.activate(board_target)` loads the `PersistentLeaderboard`
    (WAL replay from postgres) or creates a new empty one; the target
    actor *is* the existing single-owner task.
-4. The command is deserialized and applied; the result becomes a
-   `Response` routed back to `reply.id`; the waiter resolves; the REST
+4. The command is deserialized and applied; the result becomes an
+   `Answer` routed back to `reply.id`; the waiter resolves; the REST
    handler answers; the ephemeral handle drops (RAII).
 5. `ClusterLocator`'s lazy open + the hop-guarded proxy retire in favor
    of placement + activation + NACK retry. Lease epochs under

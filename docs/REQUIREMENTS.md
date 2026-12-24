@@ -71,7 +71,7 @@ Not goals in v1 (each gets re-evaluation, § 15):
 | ephemeral target | A target id an app allocates on its hosting node, guaranteed by construction to hash there under the current view; never leased |
 | lease | Store-enforced single-holder lock per target id with a monotonic epoch |
 | tell | One-way message send (transport-confirmed, no application reply) |
-| ask | Request between target ids; the sender's own target id is the reply destination, resolved by a routed response message |
+| ask | Request between target ids; the sender's own target id is the reply destination, resolved by a routed answer message |
 
 ## 4. Identity — R-ID
 
@@ -196,12 +196,12 @@ Not goals in v1 (each gets re-evaluation, § 15):
 - **R-MSG-1 [new]** Messages carry an **arbitrary binary payload** (byte
   blob, no schema; size-capped by config § 12) to an arbitrary binary
   **target id**, plus the sending target id (`from`, R-ID-4).
-- **R-MSG-2 [new]** **Tell** is a one-way send: no application response.
+- **R-MSG-2 [new]** **Tell** is a one-way send: no application answer.
   (The sender may still observe a transport-level confirmation; that is an
   implementation detail, not an application reply.)
-- **R-MSG-3 [new]** **Ask** requires a response message. The request
+- **R-MSG-3 [new]** **Ask** requires an answer message. The request
   carries the sender's own target id (`from`) and the cluster routes the
-  response back to it by the same placement rules as any other message —
+  answer back to it by the same placement rules as any other message —
   to the node currently hosting the sender's target (R-ID-4, R-PLC-5).
 - **R-MSG-4 [new]** **Delivery guarantee:** the cluster guarantees
   delivery of each message to **at least one node**. Precisely: a send is
@@ -218,12 +218,12 @@ Not goals in v1 (each gets re-evaluation, § 15):
   is the required behavior for frames that are malformed, oversized, of an
   unknown version, or addressed to a handler with no capacity).
 - **R-MSG-6 [new]** Duplicates: retries make delivery at-least-once.
-  Ask responses are correlated by `(from target, message id)` and
+  Ask answers are correlated by `(from target, message id)` and
   deduplicated by the requester (exactly one visible to the caller). Tell duplicates reach the application unless
   it deduplicates; payloads must be idempotent-retryable or carry the
   message id (which the library surfaces to the handler).
 - **R-MSG-7 [new]** Ask has a caller-visible timeout; exhaustion surfaces
-  as a timeout error. A late response (after the caller gave up) is
+  as a timeout error. A late answer (after the caller gave up) is
   discarded by the requester.
 - **R-MSG-8 [new]** Backpressure: handler dispatch uses bounded inboxes;
   an overflowing handler yields a NACK (busy) so the send retries
@@ -332,7 +332,7 @@ Not goals in v1 (each gets re-evaluation, § 15):
   target id, ephemeral-allocated ask round-trip, activation create/drop
   and single-flight, NACK →
   view-refresh → retry success, node-death reroute within ~membership
-  TTL, busy-handler backpressure, response dedup.
+  TTL, busy-handler backpressure, answer dedup.
 - **R-TST-4 [inherited]** Live-gated suites (`CLUSTARD_POSTGRES_TEST=1`
   against PostgreSQL 19, `CLUSTARD_CASSANDRA_TEST=1` against Cassandra
   5) verify the store (CAS semantics, TTL expiry, epoch monotonicity,

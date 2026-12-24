@@ -22,7 +22,7 @@ use clustard::{
 };
 use rand::{RngExt as _, SeedableRng as _};
 
-/// The ask payload the listeners answer to, and the response.
+/// The ask payload the listeners answer to, and the answer.
 pub const PING_BYTES: &[u8] = b"ping";
 pub const PONG_BYTES: &[u8] = b"pong";
 /// Listener id prefix: listener `n` is `ping{n}`.

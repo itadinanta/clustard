@@ -11,7 +11,7 @@ use clustard::{
     StubStore, Target, TargetId,
 };
 
-/// The ask payload/response and tell body shared by the tests.
+/// The ask payload/answer and tell body shared by the tests.
 const MSG: &[u8] = b"msg";
 
 fn tid(id: &str) -> TargetId {

@@ -56,8 +56,8 @@ pub trait Target: Send + Sync + 'static {
     /// already acked at mailbox-queue time (R-MSG-4).
     async fn tell(self: Arc<Self>, ctx: MsgCtx, payload: Vec<u8>);
 
-    /// Request/response. The `Err` payload is diagnostic bytes carried
-    /// in `Response(status=Error)`. A panic is isolated: the task stops,
+    /// Request/answer. The `Err` payload is diagnostic bytes carried
+    /// in `Answer(status=Error)`. A panic is isolated: the task stops,
     /// the registry entry is removed, the next message re-activates
     /// (§ 9.1 halt-unload).
     async fn ask(
@@ -73,7 +73,7 @@ pub struct MsgCtx {
     /// The sending party's target id. Routing metadata, **not
     /// authenticated** under v1 plaintext (§ 8, Q5).
     pub from: Option<TargetId>,
-    /// The exchange id (echoed by the response).
+    /// The exchange id (echoed by the answer).
     pub msg_id: u64,
     /// The held lease epoch while `Ownership::Exclusive` grants one
     /// (§ 10) — the app's fencing stamp; `None` otherwise.
@@ -81,7 +81,7 @@ pub struct MsgCtx {
 }
 
 /// One message in flight to a mailbox: ask carries the oneshot the
-/// dispatch resolves into the `Response` frame; tell does not.
+/// dispatch resolves into the `Answer` frame; tell does not.
 pub(crate) struct Envelope {
     pub(crate) ctx: MsgCtx,
     pub(crate) payload: Vec<u8>,
@@ -361,7 +361,7 @@ impl Registry {
 }
 
 /// The diagnostic for a handler panic (§ 9.1 halt-unload): tell's entry
-/// is discarded with it, ask resolves an error response.
+/// is discarded with it, ask resolves an error answer.
 const PANIC_DIAG: &[u8] = b"target panicked";
 
 /// The single-writer task of one live target (R-MSG-11): drain the
@@ -394,7 +394,7 @@ fn spawn_mailbox(
                             tokio::spawn(async move { handler.ask(ctx, payload).await }).await;
                         match outcome {
                             Ok(result) => {
-                                // Resolved to the transport's response
+                                // Resolved to the transport's answer
                                 // task; a dropped oneshot = requester gone.
                                 let _ = tx.send(result);
                                 None

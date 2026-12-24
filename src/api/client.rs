@@ -33,7 +33,7 @@ use crate::{
     core::{Error, NodeIdentity, Result, TargetId},
     mapping::ClusterView,
     routing::{Envelope, MsgCtx, Registry},
-    serialization::{Frame, NackReason, ResponseStatus},
+    serialization::{AnswerStatus, Frame, NackReason},
     topology::Member,
     transport::{DROPPED_REQUEST_DIAG, PeerConn, PeerPool},
 };
@@ -49,10 +49,10 @@ pub struct Client {
     /// Receive-path dispatch target (activation + mailbox) and the
     /// ephemeral registry backing the `from`-hosting check (R-ID-4).
     registry: Arc<Registry>,
-    /// Pending exchanges awaiting `Ack`/`Response`/`Nack`, correlated by
+    /// Pending exchanges awaiting `Ack`/`Answer`/`Nack`, correlated by
     /// `msg_id` — ids are unique per node incarnation (§ 6), and
     /// `Ack`/`Nack` carry no `from`, so the id alone is the key; the
-    /// expected `from` rides in the entry for the response check
+    /// expected `from` rides in the entry for the answer check
     /// (examples/benchmark DESIGN deviation 3). Std mutex: every critical
     /// section is a map operation, never held across an `await`, so the
     /// sync `on_ack`/`on_nack` conn-task hooks can lock it too.
@@ -62,20 +62,20 @@ pub struct Client {
     config: Config,
     /// Node stop signal: sends fail fast once shutdown began.
     stop: watch::Receiver<bool>,
-    /// Hand-off for ask responses to be routed (see
+    /// Hand-off for ask answers to be routed (see
     /// [`route_reply`](Self::route_reply)): the pool-based send runs on
     /// the routing task, not the connection reader that produced the
-    /// response.
+    /// answer.
     reply_tx: tokio::sync::mpsc::Sender<Frame>,
 }
 
 /// What a registered pending exchange waits for: `Ack` (tell) or the
-/// routed `Response` (ask). A mismatching frame for a live exchange is a
+/// routed `Answer` (ask). A mismatching frame for a live exchange is a
 /// protocol oddity — ignored, the exchange keeps waiting for its kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Expect {
     Ack,
-    Response,
+    Answer,
 }
 
 /// Resolution delivered to the waiting exchange: terminal, or retryable
@@ -93,10 +93,10 @@ enum Local {
     Retry,
 }
 
-/// One in-flight exchange: the waiter's oneshot (first response wins,
+/// One in-flight exchange: the waiter's oneshot (first answer wins,
 /// later duplicates discarded, R-MSG-6).
 struct PendingExchange {
-    /// The `from` id the response must be addressed to (frame `target`).
+    /// The `from` id the answer must be addressed to (frame `target`).
     from: TargetId,
     expect: Expect,
     tx: oneshot::Sender<Exchange>,
@@ -129,7 +129,7 @@ impl Client {
         let seed = std::collections::hash_map::RandomState::new()
             .build_hasher()
             .finish();
-        // Response hand-off queue (see the routing task below).
+        // Answer hand-off queue (see the routing task below).
         let (reply_tx, mut reply_rx) =
             tokio::sync::mpsc::channel::<Frame>(config.peer_queue_frames);
         let client = Arc::new(Self {
@@ -143,7 +143,7 @@ impl Client {
             stop,
             reply_tx,
         });
-        // The response-routing task: responses produced on inbound
+        // The answer-routing task: answers produced on inbound
         // connections hand their frame to this queue instead of dialing
         // through the pool inline. Beyond keeping the reader task free
         // of connection establishment, the queue boundary is what breaks
@@ -156,7 +156,7 @@ impl Client {
                     break; // client gone; queued replies die with it
                 };
                 if let Err(err) = client.route_reply_frame(frame).await {
-                    tracing::warn!(%err, "ask response could not be routed");
+                    tracing::warn!(%err, "ask answer could not be routed");
                 }
             }
         });
@@ -179,7 +179,7 @@ impl Client {
             .map(|_| ())
     }
 
-    /// Like [`tell`](Self::tell), then await the `Response` routed back
+    /// Like [`tell`](Self::tell), then await the `Answer` routed back
     /// to `from` (the reply destination **is** `from`, R-MSG-3);
     /// duplicates beyond the first are discarded (R-MSG-6).
     pub async fn ask(
@@ -206,7 +206,7 @@ impl Client {
             target: target.clone(),
             payload,
         };
-        self.run_exchange(&frame, &target, from, Expect::Response, timeout)
+        self.run_exchange(&frame, &target, from, Expect::Answer, timeout)
             .await
     }
 
@@ -239,7 +239,7 @@ impl Client {
 
     /// § 7 send path with the attempt budget: pre-flight (shutdown,
     /// `from` hosting, caps), then per attempt — placement → pooled conn
-    /// → register pending **before** sending → await `Ack`/`Response`
+    /// → register pending **before** sending → await `Ack`/`Answer`
     /// under the remaining budget. Retryable failures (NACK, connect
     /// error) refresh the view and retry; the overall `timeout` never
     /// extends.
@@ -366,10 +366,10 @@ impl Client {
     ) -> Local {
         let (tx, rx) = oneshot::channel();
         let (payload, respond) = match (frame, expect) {
-            (Frame::Ask { payload, .. }, Expect::Response) => (payload.clone(), Some(tx)),
+            (Frame::Ask { payload, .. }, Expect::Answer) => (payload.clone(), Some(tx)),
             (Frame::Tell { payload, .. }, Expect::Ack) => (payload.clone(), None),
             // `run_exchange` only ever pairs an Ask frame with
-            // `Expect::Response` and a Tell frame with `Expect::Ack`.
+            // `Expect::Answer` and a Tell frame with `Expect::Ack`.
             _ => unreachable!("exchange kind matches its frame"),
         };
         let envelope = Envelope {
@@ -393,7 +393,7 @@ impl Client {
         }
         match expect {
             Expect::Ack => Local::Done(Ok(Vec::new())),
-            Expect::Response => match tokio::time::timeout(remaining, rx).await {
+            Expect::Answer => match tokio::time::timeout(remaining, rx).await {
                 Ok(Ok(Ok(bytes))) => Local::Done(Ok(bytes)),
                 Ok(Ok(Err(diag))) => Local::Done(Err(Error::Remote(
                     String::from_utf8_lossy(&diag).into_owned(),
@@ -432,33 +432,33 @@ impl Client {
         self.next_msg_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Receive-path hook: a `Response` frame whose `target` (= the
+    /// Receive-path hook: an `Answer` frame whose `target` (= the
     /// request's `from` id) passed the ownership check here (§ 7
     /// receive). Pending lookup by `msg_id`; unknown/expired → discard
     /// quietly (late/duplicate/relocated ephemeral, R-MSG-7, R-PLC-10);
-    /// known → resolve the waiter, first response wins (R-MSG-6).
-    pub(crate) fn on_response(
+    /// known → resolve the waiter, first answer wins (R-MSG-6).
+    pub(crate) fn on_answer(
         &self,
         msg_id: u64,
         target: TargetId,
         request_target: TargetId,
-        status: ResponseStatus,
+        status: AnswerStatus,
         payload: Vec<u8>,
     ) {
         let entry = self.pending.lock().expect("pending lock").remove(&msg_id);
         let Some(PendingExchange { from, expect, tx }) = entry else {
             tracing::trace!(
                 msg_id,
-                response_target = ?target,
-                "response for no pending exchange; discarded"
+                answer_target = ?target,
+                "answer for no pending exchange; discarded"
             );
             return;
         };
-        if expect != Expect::Response {
-            // A Response arriving for a tell: protocol oddity upstream;
+        if expect != Expect::Answer {
+            // An Answer arriving for a tell: protocol oddity upstream;
             // the tell already resolved on its Ack (entries are removed
             // on resolution, so this is a duplicate racing the removal).
-            tracing::debug!(msg_id, "response for a non-ask exchange; discarded");
+            tracing::debug!(msg_id, "answer for a non-ask exchange; discarded");
             return;
         }
         if from != target {
@@ -468,17 +468,17 @@ impl Client {
                 msg_id,
                 expected = ?from,
                 got = ?target,
-                "response addressed to a different from-id; discarded"
+                "answer addressed to a different from-id; discarded"
             );
             return;
         }
         let result = match status {
-            ResponseStatus::Ok => Ok(payload),
-            ResponseStatus::Error => Err(Error::Remote(
+            AnswerStatus::Ok => Ok(payload),
+            AnswerStatus::Error => Err(Error::Remote(
                 String::from_utf8_lossy(&payload).into_owned(),
             )),
         };
-        tracing::trace!(msg_id, echo = ?request_target, "ask response resolved");
+        tracing::trace!(msg_id, echo = ?request_target, "ask answer resolved");
         let _ = tx.send(Exchange::Done(result));
     }
 
@@ -513,23 +513,23 @@ impl Client {
         }
     }
 
-    /// Hand a `Response` to the routing task (§ 7 receive: responses are
+    /// Hand an `Answer` to the routing task (§ 7 receive: answers are
     /// routed frames, they leave via the ordinary placement-based send
     /// path). Queue full = backpressure (await); closed = client gone.
     pub(crate) async fn route_reply(&self, frame: Frame) -> Result<()> {
         self.reply_tx.send(frame).await.map_err(|_| Error::Shutdown)
     }
 
-    /// The routing task's leg: route a `Response` to the node hosting its
+    /// The routing task's leg: route an `Answer` to the node hosting its
     /// `target` (the request's `from` id) with the standard attempt
-    /// budget. A response that cannot be routed surfaces in the
+    /// budget. An answer that cannot be routed surfaces in the
     /// requester's timeout.
     async fn route_reply_frame(&self, frame: Frame) -> Result<()> {
         let target = match &frame {
-            Frame::Response { target, .. } => target,
+            Frame::Answer { target, .. } => target,
             other => {
                 return Err(Error::Config(format!(
-                    "route_reply expects a Response, got {other:?}"
+                    "route_reply expects an Answer, got {other:?}"
                 )));
             }
         };

@@ -19,11 +19,11 @@ pub enum Error {
     /// owner (R-MSG-4: never Ok-and-lost).
     #[error("placement retries exhausted")]
     PlacementExhausted,
-    /// Ask: response deadline; tell: ack deadline.
+    /// Ask: answer deadline; tell: ack deadline.
     #[error("timed out")]
     Timeout,
     /// The remote handler ran and returned `Err` (`ask` only; carried by
-    /// the response frame's `status=Error` payload). Distinct from
+    /// the answer frame's `status=Error` payload). Distinct from
     /// [`Error::NotAccepted`] (delivery or activation refused before the
     /// handler ran): here the target accepted the message and its logic
     /// failed. Added by the examples/benchmark spike, owner-approved

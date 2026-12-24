@@ -16,7 +16,7 @@ core promise of the library:
 - the ask's `from` party in both supported forms: a **named** pinger id
   (`pingerX`, hosted by view placement — the default) and an **ephemeral**
   reply id allocated on request (`--ephemeral`),
-- a routed ask → target → ask-response round trip correlated by `msg_id`,
+- a routed ask → target → ask-answer round trip correlated by `msg_id`,
 - the loopback transport carrying real frames (encode → route → decode).
 
 ## Command line
@@ -37,7 +37,7 @@ core promise of the library:
 
 **Listeners.** Each listener is the `Target` handler of its named target.
 On receiving a `"ping"` ask message it replies `"pong"` to the sender (per
-DESIGN § 7 the ask response is routed back to the request's `from` id by
+DESIGN § 7 the ask answer is routed back to the request's `from` id by
 ordinary placement). Any other payload is refused with a diagnostic
 (surfaces as `Error::Remote`). Listeners are **activated lazily** by the
 first ping that arrives for their target (owner ruling 2026-12-22: lazy
@@ -58,7 +58,7 @@ timeout/error to **stderr** (counted as a failure):
   `view.owner(pingerX) == self` and starts one pinger task per claimed id.
   The single-node stub view claims all M ids; on a multi-node cluster
   each node would serve only its HRW subset — the mechanic this mode
-  validates. Pingers are **send-only**: ask responses routed back to the
+  validates. Pingers are **send-only**: ask answers routed back to the
   placed `pingerX` id correlate in the requester's pending-ask table
   (`msg_id`) and never touch the activation path, so no `pingerX` target is
   ever activated.

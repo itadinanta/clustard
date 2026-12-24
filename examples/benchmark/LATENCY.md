@@ -40,14 +40,14 @@ sweep confirms it: the clusters move exactly with the flag values.
 `Config::local_bypass` (default `true`) removes the self-conn queue
 from self-owned traffic entirely: wave congestion drops from 105.6 ms
 to 2.3 ms p50, because the 256-frame queue shared by requests *and*
-routed responses is no longer on the path at all.
+routed answers is no longer on the path at all.
 
 ## Diagram 1 — warm round trip (target already activated)
 
 With `local_bypass = false` (`--no-local-bypass`) the node owns every
 target and the message still leaves through the peer connection —
 uniform self-routing. The same node's traffic shares **one outbound
-queue + one writer task** for both directions (Ask out, routed Response
+queue + one writer task** for both directions (Ask out, routed Answer
 back). With the default bypass the diagram collapses to: pinger task →
 `Registry::dispatch` → mailbox → handler spawn → oneshot back to the
 pinger — ~3 wake-ups and 1 spawn, no codec, no duplex, no shared queue.
@@ -63,7 +63,7 @@ sequenceDiagram
     participant G as registry live-map (tokio Mutex)
     participant B as mailbox task pingX
     participant H as handler task (spawned per message)
-    participant T as response task (spawned per ask)
+    participant T as answer task (spawned per ask)
     participant S as reply-routing task
     participant D as dial reader task
 
@@ -78,27 +78,27 @@ sequenceDiagram
     R->>R: accept_refusal: view.owner(target)
     R->>G: dispatch: lock live, warm hit, clone tx, unlock
     G->>B: mailbox try_send(envelope)
-    R->>T: spawn response task, reader stays free while it awaits the handler oneshot
+    R->>T: spawn answer task, reader stays free while it awaits the handler oneshot
 
     B->>H: spawn handler ask (panic isolation, per message)
     H->>H: PingListener::ask: ping -> Ok(pong)
     H-->>B: JoinHandle resolves, mailbox sends result on respond oneshot
 
     B-->>T: oneshot resolves
-    T->>S: route_reply(Response) -> reply_tx queue (256 frames)
+    T->>S: route_reply(Answer) -> reply_tx queue (256 frames)
     S->>S: owner = view.owner(from), for_member, same self-conn
-    S->>Q: try_send(Response)
+    S->>Q: try_send(Answer)
 
     Q->>W: recv wakes
-    W->>W: encode(Response)
+    W->>W: encode(Answer)
     W->>X: write_all
-    X->>D: read wakes, decode(Response)
-    D->>D: ownership check, on_response: pending.remove, resolve oneshot
+    X->>D: read wakes, decode(Answer)
+    D->>D: ownership check, on_answer: pending.remove, resolve oneshot
     D->>P: waiter wakes, elapsed logged
 ```
 
 Cost shape **[code]**: **11 task wake-ups**, **2 duplex crossings**, **2
-spawns per message** (handler + response task), **2 slots of the shared
+spawns per message** (handler + answer task), **2 slots of the shared
 256-frame queue** per round trip, **3 singleton serialization points**
 (writer task, accept reader task, routing task). No byte ever leaves the
 process; each hop is only scheduler + mpsc + codec work. The ~0.1 ms
@@ -168,7 +168,7 @@ sequenceDiagram
     B->>Q: retry try_send
     alt queue has room
         Q-->>B: Ok, round trip completes at ~103 ms
-    else still full (also consumed by routed Responses)
+    else still full (also consumed by routed Answers)
         B->>K: sleep again -> completes at ~203 ms
     end
 ```
@@ -176,11 +176,11 @@ sequenceDiagram
 Compounding factors **[code]**:
 
 - Each round trip needs **two** slots on the same queue (the Ask out and
-  the routed Response back), so 256 slots ≈ 128 in-flight exchanges.
-- The routed Response also queues behind *all remaining Asks* in the
+  the routed Answer back), so 256 slots ≈ 128 in-flight exchanges.
+- The routed Answer also queues behind *all remaining Asks* in the
   writer's drain order — replies head-of-line block behind the burst
   they are answering.
-- `reply_tx` (response routing hand-off) is the same `peer_queue_frames`
+- `reply_tx` (answer routing hand-off) is the same `peer_queue_frames`
   bound — a second 256 choke on the way back.
 
 ## Suspects, ranked, with the experiment that discriminates each

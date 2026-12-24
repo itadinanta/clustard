@@ -13,7 +13,7 @@
 //! ```
 //!
 //! All integers big-endian. `msg_id` is chosen by the requester of the
-//! exchange and echoed by Ack / Nack / Response; the variants below carry
+//! exchange and echoed by Ack / Nack / Answer; the variants below carry
 //! it explicitly so the codec never needs out-of-band state.
 
 use crate::{
@@ -41,21 +41,21 @@ const TYPE_ACK: u8 = 4;
 const TYPE_NACK: u8 = 5;
 const TYPE_TELL: u8 = 6;
 const TYPE_ASK: u8 = 7;
-const TYPE_RESPONSE: u8 = 8;
+const TYPE_ANSWER: u8 = 8;
 
 // `NackReason` codes. Unrecognized codes decode to [`NackReason::Unknown`].
 const NACK_NOT_OWNER: u8 = 1;
 const NACK_BUSY: u8 = 2;
 const NACK_NOT_ACCEPTED: u8 = 3;
 
-// `ResponseStatus` codes.
-const RESP_OK: u8 = 0;
-const RESP_ERROR: u8 = 1;
+// `AnswerStatus` codes.
+const ANSWER_OK: u8 = 0;
+const ANSWER_ERROR: u8 = 1;
 
 /// One decoded protocol frame. Routed variants (`Tell`, `Ask`,
-/// `Response`) carry the `from` party and the target placement decides
+/// `Answer`) carry the `from` party and the target placement decides
 /// on; the receiver applies the ownership check + discard rule (§ 7).
-/// **Response is a routed frame**, not a connection-local reply —
+/// **Answer is a routed frame**, not a connection-local reply —
 /// R-MSG-3's "reply to the sender's target id" made literal (§ 6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Frame {
@@ -100,11 +100,11 @@ pub(crate) enum Frame {
     /// Routed reply: `from` = the request's target, `target` = the
     /// request's `from`. Correlated by `(from target, msg_id)` on the
     /// node hosting the `from` id.
-    Response {
+    Answer {
         msg_id: u64,
         from: TargetId,
         target: TargetId,
-        status: ResponseStatus,
+        status: AnswerStatus,
         payload: Vec<u8>,
     },
 }
@@ -119,7 +119,7 @@ impl Frame {
             | Frame::Nack { msg_id, .. }
             | Frame::Tell { msg_id, .. }
             | Frame::Ask { msg_id, .. }
-            | Frame::Response { msg_id, .. } => *msg_id,
+            | Frame::Answer { msg_id, .. } => *msg_id,
         }
     }
 }
@@ -165,10 +165,10 @@ impl NackReason {
     }
 }
 
-/// Ask outcome (`Response.status`): the handler's `Ok`/`Err` mapped to
+/// Ask outcome (`Answer.status`): the handler's `Ok`/`Err` mapped to
 /// the wire; `Error`'s payload is diagnostic bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResponseStatus {
+pub(crate) enum AnswerStatus {
     Ok,
     Error,
 }
@@ -184,7 +184,7 @@ pub(crate) fn encode(frame: &Frame, out: &mut Vec<u8>) {
         Frame::Nack { msg_id, .. } => (TYPE_NACK, *msg_id),
         Frame::Tell { msg_id, .. } => (TYPE_TELL, *msg_id),
         Frame::Ask { msg_id, .. } => (TYPE_ASK, *msg_id),
-        Frame::Response { msg_id, .. } => (TYPE_RESPONSE, *msg_id),
+        Frame::Answer { msg_id, .. } => (TYPE_ANSWER, *msg_id),
     };
     out.extend_from_slice(&MAGIC.to_be_bytes());
     out.push(VERSION);
@@ -218,7 +218,7 @@ pub(crate) fn encode(frame: &Frame, out: &mut Vec<u8>) {
             write_blob16(out, target.as_bytes());
             write_blob32(out, payload);
         }
-        Frame::Response {
+        Frame::Answer {
             from,
             target,
             status,
@@ -228,8 +228,8 @@ pub(crate) fn encode(frame: &Frame, out: &mut Vec<u8>) {
             write_blob16(out, from.as_bytes());
             write_blob16(out, target.as_bytes());
             out.push(match status {
-                ResponseStatus::Ok => RESP_OK,
-                ResponseStatus::Error => RESP_ERROR,
+                AnswerStatus::Ok => ANSWER_OK,
+                AnswerStatus::Error => ANSWER_ERROR,
             });
             write_blob32(out, payload);
         }
@@ -333,16 +333,16 @@ pub(crate) fn decode(buf: &[u8]) -> Result<Frame> {
             target: TargetId::new(r.blob16()?),
             payload: r.blob32()?,
         },
-        TYPE_RESPONSE => {
+        TYPE_ANSWER => {
             // Grammar order per § 6: from, target, status, payload.
             let from = TargetId::new(r.blob16()?);
             let target = TargetId::new(r.blob16()?);
             let status = match r.u8()? {
-                RESP_OK => ResponseStatus::Ok,
-                RESP_ERROR => ResponseStatus::Error,
+                ANSWER_OK => AnswerStatus::Ok,
+                ANSWER_ERROR => AnswerStatus::Error,
                 _ => return Err(Error::NotAccepted),
             };
-            Frame::Response {
+            Frame::Answer {
                 msg_id,
                 from,
                 target,
@@ -437,7 +437,7 @@ pub(crate) fn frame_len(buf: &[u8], config: &Config) -> Result<Option<usize>> {
         TYPE_TELL | TYPE_ASK => {
             blob16(&mut r)?.is_some() && blob16(&mut r)?.is_some() && blob32(&mut r)?.is_some()
         }
-        TYPE_RESPONSE => {
+        TYPE_ANSWER => {
             blob16(&mut r)?.is_some()
                 && blob16(&mut r)?.is_some()
                 && r.buf.len() - r.pos >= 1
@@ -487,7 +487,7 @@ pub(crate) fn check_frame_caps(frame: &Frame, config: &Config) -> Result<()> {
             check("target", target.len(), config.max_target_len)?;
             check("payload", payload.len(), config.max_payload_len)
         }
-        Frame::Response {
+        Frame::Answer {
             from,
             target,
             payload,
@@ -555,18 +555,18 @@ mod tests {
                 target: target("ping0"),
                 payload: Vec::new(),
             },
-            Frame::Response {
+            Frame::Answer {
                 msg_id: 6,
                 from: target("ping0"),
                 target: target("reply-src"),
-                status: ResponseStatus::Ok,
+                status: AnswerStatus::Ok,
                 payload: b"pong".to_vec(),
             },
-            Frame::Response {
+            Frame::Answer {
                 msg_id: 7,
                 from: target("t"),
                 target: target("f"),
-                status: ResponseStatus::Error,
+                status: AnswerStatus::Error,
                 payload: b"diagnostic".to_vec(),
             },
         ];
@@ -593,11 +593,11 @@ mod tests {
     /// loop depends on this).
     #[test]
     fn frame_len_scans_incrementally() {
-        let frame = Frame::Response {
+        let frame = Frame::Answer {
             msg_id: 9,
             from: target("from-id"),
             target: target("target-id"),
-            status: ResponseStatus::Ok,
+            status: AnswerStatus::Ok,
             payload: (0u8..64).collect(),
         };
         let mut wire = Vec::new();

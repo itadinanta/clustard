@@ -4,5 +4,5 @@
 mod codec;
 
 pub(crate) use codec::{
-    Frame, HEADER_LEN, NackReason, ResponseStatus, check_frame_caps, decode, encode, frame_len,
+    AnswerStatus, Frame, HEADER_LEN, NackReason, check_frame_caps, decode, encode, frame_len,
 };

@@ -31,15 +31,13 @@ use crate::{
     core::{Error, NodeIdentity, Result, TargetId},
     mapping::ClusterView,
     routing::{Envelope, MsgCtx, Registry},
-    serialization::{
-        Frame, NackReason, ResponseStatus, check_frame_caps, decode, encode, frame_len,
-    },
+    serialization::{AnswerStatus, Frame, NackReason, check_frame_caps, decode, encode, frame_len},
     topology::Member,
     transport::{PeerStream, Transport},
 };
 
 /// The node's receive-path router: everything a connection needs to turn
-/// decoded frames into delivery, responses and correlation updates
+/// decoded frames into delivery, answers and correlation updates
 /// (DESIGN § 7 receive path). Shared by all connections of one node.
 pub(crate) struct Router {
     /// This node's identity (Hello replies, ownership comparison).
@@ -49,7 +47,7 @@ pub(crate) struct Router {
     pub(crate) view: Arc<RwLock<ClusterView>>,
     /// Live-target delivery (activation + mailboxes).
     pub(crate) registry: Arc<Registry>,
-    /// Pending-ask correlation and the routed-send path for responses.
+    /// Pending-ask correlation and the routed-send path for answers.
     pub(crate) client: Arc<Client>,
     /// Set once shutdown began: routed frames are refused with
     /// `NotAccepted` (§ 11 stop-accepting).
@@ -62,7 +60,7 @@ pub(crate) struct Router {
 /// plus the optional believed-owner hint.
 type Refusal = (NackReason, Option<String>);
 
-/// Response diagnostic for a request whose target halted before the
+/// Answer diagnostic for a request whose target halted before the
 /// handler resolved it (the requester gets an error, not a timeout).
 pub(crate) const DROPPED_REQUEST_DIAG: &[u8] = b"target dropped the request";
 
@@ -87,7 +85,7 @@ impl Router {
 
     /// Handle one decoded frame on a connection whose outbound queue is
     /// `reply` (connection-local `Ack`/`Nack`/`Pong` go back there;
-    /// ask *responses* are routed frames — they leave via the ordinary
+    /// ask *answers* are routed frames — they leave via the ordinary
     /// placement-based send path, not this connection, § 6/§ 7).
     pub(crate) async fn handle_frame(&self, frame: Frame, reply: &mpsc::Sender<Frame>) {
         match frame {
@@ -97,7 +95,7 @@ impl Router {
             Frame::Pong => {}
             Frame::Ack { msg_id } => self.client.on_ack(msg_id),
             Frame::Nack { msg_id, reason, .. } => self.client.on_nack(msg_id, reason),
-            Frame::Response {
+            Frame::Answer {
                 msg_id,
                 from,
                 target,
@@ -114,8 +112,7 @@ impl Router {
                     });
                     return;
                 }
-                self.client
-                    .on_response(msg_id, target, from, status, payload);
+                self.client.on_answer(msg_id, target, from, status, payload);
             }
             Frame::Tell {
                 msg_id,
@@ -182,27 +179,27 @@ impl Router {
                     Ok(()) => {
                         // The handler runs on the target's mailbox task;
                         // awaiting `respond` here would head-of-line block
-                        // this reader, so the response rides its own task
+                        // this reader, so the answer rides its own task
                         // (R-MSG-10: no ordering to preserve).
                         let client = Arc::clone(&self.client);
                         tokio::spawn(async move {
                             let (status, payload) = match rx.await {
-                                Ok(Ok(bytes)) => (ResponseStatus::Ok, bytes),
-                                Ok(Err(diag)) => (ResponseStatus::Error, diag),
+                                Ok(Ok(bytes)) => (AnswerStatus::Ok, bytes),
+                                Ok(Err(diag)) => (AnswerStatus::Error, diag),
                                 // The target halted mid-handler: answer
                                 // an error so the requester doesn't just
                                 // time out.
-                                Err(_) => (ResponseStatus::Error, DROPPED_REQUEST_DIAG.to_vec()),
+                                Err(_) => (AnswerStatus::Error, DROPPED_REQUEST_DIAG.to_vec()),
                             };
-                            let response = Frame::Response {
+                            let answer = Frame::Answer {
                                 msg_id,
                                 from: target,
                                 target: from,
                                 status,
                                 payload,
                             };
-                            if let Err(err) = client.route_reply(response).await {
-                                tracing::warn!(%err, msg_id, "ask response could not be routed");
+                            if let Err(err) = client.route_reply(answer).await {
+                                tracing::warn!(%err, msg_id, "ask answer could not be routed");
                             }
                         });
                     }

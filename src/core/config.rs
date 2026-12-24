@@ -52,7 +52,7 @@ pub struct Config {
     // — transport / delivery —
     /// Peer connect timeout.
     pub connect_timeout: Duration,
-    /// Ask response / tell ack deadline (per-call override sugar:
+    /// Ask answer / tell ack deadline (per-call override sugar:
     /// `client.ask_with(..).timeout(d)`).
     pub ask_timeout: Duration,
     /// Send attempts: 1 initial + retries.

@@ -30,7 +30,7 @@ use rand::{RngExt as _, SeedableRng as _};
 
 /// The ask payload the listeners answer to.
 const PING: &str = "ping";
-/// The ask response.
+/// The ask's answer.
 const PONG: &str = "pong";
 /// The wire form of [`PING`].
 const PING_BYTES: &[u8] = PING.as_bytes();
@@ -104,7 +104,7 @@ pub(super) struct PingArgs {
 }
 
 /// One named ping listener: the `Target` handler of its target. The ask
-/// response is routed back to the requesting `from` id by ordinary
+/// answer is routed back to the requesting `from` id by ordinary
 /// placement (DESIGN § 7) — replying to the sender is just returning.
 struct PingListener {
     name: String,
@@ -136,7 +136,7 @@ impl Target for PingListener {
 /// `ping0`..`ping{N-1}` and refuses every other shape (DESIGN § 3.1 —
 /// foreign-shaped ids, including ephemeral ones, must not create state).
 /// The named pingers' `pingerX` shape is refused on purpose: a pinger is a
-/// send-only identity — responses routed back to it correlate in the
+/// send-only identity — answers routed back to it correlate in the
 /// requester's pending-ask table and never dispatch to a mailbox, so
 /// there is nothing to activate.
 struct PingFactory {

@@ -32,7 +32,7 @@ ClusterNode::builder()
   `Client::check_hosted` applies to domain-id `from` parties (R-ID-4) —
   the ephemeral path short-circuits it via the ephemeral registry, so
   named mode is what exercises the *view-placement* branch and the reply
-  routing back to a placed domain id. Pingers are send-only: `Response`
+  routing back to a placed domain id. Pingers are send-only: `Answer`
   frames correlate in the pending-ask table and bypass the registry's
   dispatch/activation path, so no `pingerX` target is activated and the
   factory refuses the shape. Ephemeral mode (`--ephemeral`) is the
@@ -47,7 +47,7 @@ ClusterNode::builder()
   itself through the ordinary `PeerPool` path, so every ping/pong runs the
   real handshake (`Hello`), the frame codec (encode → bounded writer queue
   → stream → reader → decode), the § 7 receive-path ownership check, and
-  the routed `Response` — in process. This is the § 8 seam's first
+  the routed `Answer` — in process. This is the § 8 seam's first
   non-TCP carrier; delivery semantics are untouched.
 - **StubStore.** `members()` = self after the first heartbeat → the one-row
   view places every target here (R-SNG-1: HRW over one member is always
@@ -58,11 +58,11 @@ ClusterNode::builder()
 § 3.1 ephemeral allocation (random-start nonce probe, RAII unregister —
 `--ephemeral`) and named domain ids as `from` parties with no allocation
 (named mode) · § 4 HRW owner over the one-row view · § 6 codec over a live
-stream (`Hello`/`Ask`/`Ack`-free ask/`Response`) · § 7 send path
+stream (`Hello`/`Ask`/`Ack`-free ask/`Answer`) · § 7 send path
 (pre-flight `owner(from) == self` — both branches: the ephemeral-registry
 fast path and the view-placement branch for named `from` ids — pending
 correlation, timeout) + receive path (ownership check, activation,
-response routing back to `from`, including a domain-id `from`) · § 8
+answer routing back to `from`, including a domain-id `from`) · § 8
 handshake over the seam · § 9.1 activation single-flight + per-target
 mailbox · § 11 start (first heartbeat, first view, poll loop) and graceful
 shutdown · § 12 config validation.
@@ -70,7 +70,7 @@ shutdown · § 12 config validation.
 ## Deviations & discoveries (also recorded in `docs/DESIGN.md`)
 
 1. **`Error::Remote(String)`** (owner-approved 2026-12-22): § 13 had no
-   variant for a remote handler `Err` (`Response(status=Error)` +
+   variant for a remote handler `Err` (`Answer(status=Error)` +
    diagnostic bytes). `ask` surfaces `Remote(diagnostic)`.
 2. **`Error.Config(String)`**: § 13/§ 12 validate at construction but the
    enum had no variant for validation / builder-precondition failure.

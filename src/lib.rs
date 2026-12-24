@@ -47,7 +47,7 @@
 //! **Public API**: [`api`] — [`ClusterNode`] (+ [`ClusterNodeBuilder`])
 //! owns everything: poll loop, lifecycle, [`Client`] access and ephemeral
 //! allocation; the [`Client`] does ask/tell with sender-side
-//! view-refreshed retries, correlated responses, never Ok-and-lost.
+//! view-refreshed retries, correlated answers, never Ok-and-lost.
 //!
 //! All public items are also re-exported at the crate root, so
 //! `clustard::ClusterNode` and `clustard::api::ClusterNode` are the
