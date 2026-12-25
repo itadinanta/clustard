@@ -109,6 +109,19 @@ pub async fn build_node<S: MembershipStore + LeaseStore + 'static>(
     addr: String,
     factory: Arc<dyn Factory>,
 ) -> Arc<ClusterNode> {
+    build_node_with_config(store, name, addr, factory, test_config()).await
+}
+
+/// [`build_node`] with an explicit per-node `config` (the memory-store
+/// churn tests stagger `poll_interval` to hold one node's view stale
+/// while another refreshes).
+pub async fn build_node_with_config<S: MembershipStore + LeaseStore + 'static>(
+    store: Arc<S>,
+    name: &str,
+    addr: String,
+    factory: Arc<dyn Factory>,
+    config: Config,
+) -> Arc<ClusterNode> {
     let membership: Arc<dyn MembershipStore> = store.clone();
     let leases: Arc<dyn LeaseStore> = store;
     ClusterNode::builder()
@@ -116,7 +129,7 @@ pub async fn build_node<S: MembershipStore + LeaseStore + 'static>(
         .advertise_addr(addr)
         .stores(membership, leases)
         .factory(factory)
-        .config(test_config())
+        .config(config)
         .start()
         .await
         .expect("node start")

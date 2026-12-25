@@ -209,11 +209,15 @@ trait LeaseStore { try_acquire(target, me, ttl) -> Option<Epoch>;
 - `Error::Store(String)` + `Result<T>` alias.
 - Implementations: `PostgresStore` (§ 14), `StubStore` (single-node:
   self-row on heartbeat, epoch-1 grants, no-op releases — one code path
-  for both modes), and a `MemoryStore` behind a `test-util` feature: a
-  shared `Arc`-behind-Mutex pair of tables with the same CAS/expiry
-  semantics, enabling multi-node integration tests with no external store.
-  MemoryStore is test-only; production seams stay Postgres (§ 14) and
-  Cassandra (§ 19) via the same trait pair.
+  for both modes), and `MemoryStore` (feature `test-util`, **landed
+  2026-12-25**): a shared `Arc`-behind-Mutex pair of tables on the
+  **tokio clock**, so paused-time tests drive expiry deterministically;
+  per-handle advertise addresses (`with_address`) mirror one store
+  instance per node. Statement-for-statement parity with
+  `postgres.cluster` is held by `tests/memory_store.rs` (the
+  `tests/postgres_store.rs` semantics ported). MemoryStore is test-only;
+  production seams stay Postgres (§ 14) and Cassandra (§ 19) via the same
+  trait pair.
 
 ## 6. Wire protocol
 
@@ -735,7 +739,13 @@ Consequences:
    `transport`, `client` (ask/tell + ephemeral allocation), factory/
    activation + per-target dispatch (`registry`); 3-node in-process
    integration suite on loopback TCP. This is the differentiating layer;
-   it lands fully CI-testable with `MemoryStore`.
+   it lands fully CI-testable with `MemoryStore`. **`MemoryStore` and
+   its always-running suites landed 2026-12-25**: `tests/memory_store.rs`
+   (store semantics on the paused tokio clock, parity with
+   `tests/postgres_store.rs`) and `tests/fabric_memory.rs` (three
+   memory-backed nodes + real loopback TCP, reproducing the ping/
+   roundrobin scenarios plus the churn cases: crash reroute after the
+   membership TTL, stale-view `Nack(NotOwner)` → view refresh → retry).
 3. **Stage 3 — Postgres store**: `topology/postgres.rs` + `query/queries.toml`
    catalog, live suite `CLUSTARD_POSTGRES_TEST=1` (CAS/expiry/epoch
    semantics + 3-node e2e against compose PG 19). **Landed 2026-12-24**:

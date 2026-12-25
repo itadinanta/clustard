@@ -8,7 +8,10 @@
 //! the fabric end to end on one node. Stage 3's backends implement both
 //! store traits against live databases: `PostgresStore` (feature
 //! `postgres`, DESIGN § 14) and `CassandraStore` (feature `cassandra`,
-//! DESIGN § 19); `MemoryStore` (multi-node tests) stays `todo!()`.
+//! DESIGN § 19); `MemoryStore` (feature `test-util`) is the in-process
+//! test twin of the Postgres semantics on the tokio clock, powering the
+//! always-running `tests/memory_store.rs` and `tests/fabric_memory.rs`
+//! suites.
 //!
 //! The parties of messaging are **target ids, not nodes** (R-MSG-1):
 //! messages flow `from` → `target` as arbitrary binary payloads; nodes

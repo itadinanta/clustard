@@ -19,8 +19,8 @@ goes to the git log.
   `transport/`, `routing/`, `api/`), public API re-exported at the crate
   root. Stages 1–2 (DESIGN § 18) are implemented and green (coordination
   core + ask/tell fabric; `benchmark` example runs ping/roundrobin on one
-  node over loopback). **Stage 3 landed 2026-12-24** (uncommitted, owner
-  to review): `PostgresStore` (feature `postgres`, default) implements
+  node over loopback). **Stage 3 landed 2026-12-24** (committed):
+  `PostgresStore` (feature `postgres`, default) implements
   both store traits from the `query/queries.toml` catalog; live backend
   suite `tests/postgres_store.rs` and three-node fabric suites
   `tests/fabric_postgres.rs` (live PG, real TCP) /
@@ -32,8 +32,17 @@ goes to the git log.
   `lease_epoch` table, catalog section `cassandra.cluster`; live suites
   `tests/cassandra_store.rs` + `tests/fabric_cassandra.rs`, env-gated
   `CLUSTARD_CASSANDRA_TEST=1` (default `127.0.0.1:9042`). Backend
-  catalog mechanics shared in `topology/catalog.rs`. `MemoryStore`
-  (feature `test-util`) is still `todo!()`.
+  catalog mechanics shared in `topology/catalog.rs`. **`MemoryStore`
+  landed 2026-12-25** (feature `test-util`, now in `default`; DESIGN
+  § 5): shared `Arc`-behind-Mutex tables on the **tokio clock**
+  (`start_paused` tests drive expiry deterministically; tokio dev
+  feature `test-util` enabled), per-handle advertise addresses via
+  `with_address`; always-running suites `tests/memory_store.rs` (the
+  Postgres store semantics ported, 11 tests) and
+  `tests/fabric_memory.rs` (three memory-backed nodes over loopback TCP:
+  ping/roundrobin ports **plus the churn cases** — crash reroute after
+  membership TTL via a test-local `Crashable` store handle, and
+  stale-view `Nack(NotOwner)` → view refresh → retry).
   Quality gates (`test`, `clippy --all-targets`, `fmt --check`, rustdoc
   `-D warnings`, both with and without default features) pass.
 - The design's two halves: Layer 1 (coordination core) is a **port** of

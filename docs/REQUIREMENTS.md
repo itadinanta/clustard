@@ -333,6 +333,14 @@ Not goals in v1 (each gets re-evaluation, § 15):
   and single-flight, NACK →
   view-refresh → retry success, node-death reroute within ~membership
   TTL, busy-handler backpressure, answer dedup.
+  *Status 2026-12-25:* covered by `tests/fabric_memory.rs` (always
+  running, shared `MemoryStore`) and the Postgres/Cassandra fabric
+  suites — routing to owner, ask round-trip via the sender's target id,
+  ephemeral-allocated ask round-trip, **NACK → view-refresh → retry**
+  (`stale_view_nack_then_retry`) and **node-death reroute within the
+  membership TTL** (`crashed_node_reroutes_after_ttl`). Still untested:
+  the discard rule, activation create/drop and single-flight,
+  busy-handler backpressure, answer dedup.
 - **R-TST-4 [inherited]** Live-gated suites (`CLUSTARD_POSTGRES_TEST=1`
   against PostgreSQL 19, `CLUSTARD_CASSANDRA_TEST=1` against Cassandra
   5) verify the store (CAS semantics, TTL expiry, epoch monotonicity,
