@@ -4,14 +4,16 @@
 //! Canonical record of semantics: [`docs/DESIGN.md`](../docs/DESIGN.md)
 //! and [`docs/REQUIREMENTS.md`](../docs/REQUIREMENTS.md) — they are the
 //! source of truth over the implementation. Stages 1–2 (DESIGN § 18)
-//! are implemented; the `benchmark` example (`cargo run --example benchmark -- ping`) runs
-//! the fabric end to end on one node. Stage 3's backends implement both
-//! store traits against live databases: `PostgresStore` (feature
-//! `postgres`, DESIGN § 14) and `CassandraStore` (feature `cassandra`,
-//! DESIGN § 19); `MemoryStore` (feature `test-util`) is the in-process
-//! test twin of the Postgres semantics on the tokio clock, powering the
-//! always-running `tests/memory_store.rs` and `tests/fabric_memory.rs`
-//! suites.
+//! are implemented; the `benchmark` example
+//! (`cargo run --example benchmark -- ping`) runs the fabric end to end
+//! on one node, or an in-process N-node cluster over loopback TCP with
+//! `--backend memory|postgresql|cassandra --nodes N`. Stage 3's backends
+//! implement both store traits against live databases: `PostgresStore`
+//! (feature `postgres`, DESIGN § 14) and `CassandraStore` (feature
+//! `cassandra`, DESIGN § 19); `MemoryStore` (feature `test-util`) is the
+//! in-process test twin of the Postgres semantics on the tokio clock,
+//! powering the always-running `tests/memory_store.rs` and
+//! `tests/fabric_memory.rs` suites.
 //!
 //! The parties of messaging are **target ids, not nodes** (R-MSG-1):
 //! messages flow `from` → `target` as arbitrary binary payloads; nodes

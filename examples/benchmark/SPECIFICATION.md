@@ -1,11 +1,13 @@
 # ping — spike specification
 
 A subcommand of the `benchmark` harness (`examples/benchmark`: `main.rs`
-holds the CLI root and tracing, `ping.rs` this spike) that exercises
-clustard's **ask/tell fabric** end to end on a **single node**, to
-validate the design (canonical record: `docs/DESIGN.md`). This directory
-holds the spike: this file (what it must do) and `DESIGN.md` (how it maps
-onto clustard).
+holds the CLI root and tracing, `ping.rs` this spike, `cluster.rs` the
+shared backend/node-count harness) that exercises clustard's **ask/tell
+fabric** end to end to validate the design (canonical record:
+`docs/DESIGN.md`). By default it runs on a **single node**;
+`--backend`/`--nodes` turn it into an in-process **multi-node cluster**.
+This directory holds the spike: this file (what it must do) and
+`DESIGN.md` (how it maps onto clustard).
 
 ## Goal
 
@@ -17,12 +19,21 @@ core promise of the library:
   (`pingerX`, hosted by view placement — the default) and an **ephemeral**
   reply id allocated on request (`--ephemeral`),
 - a routed ask → target → ask-answer round trip correlated by `msg_id`,
-- the loopback transport carrying real frames (encode → route → decode).
+- the loopback transport carrying real frames (encode → route → decode),
+- multi-node mode (`--backend memory|postgresql|cassandra --nodes N`):
+  the same behaviors with listeners, pinger ids and replies spread over
+  N nodes by HRW placement, messages genuinely crossing node boundaries
+  over loopback TCP.
 
 ## Command line
 
 | flag | default | meaning |
 |---|---|---|
+| `--backend <BACKEND>` | `stub` | coordination backend: `stub` (single node, loopback carrier), `memory` (shared in-process tables), `postgresql` (alias `postgres`), `cassandra` — the live backends need a reachable dev database |
+| `--nodes <N>` | `1` for `stub`, `3` otherwise | number of cluster nodes in this process; `stub` accepts only `1` |
+| `--db-host <HOST>` | `127.0.0.1` | database host (`postgresql`/`cassandra`) |
+| `--db-port <PORT>` | `15432` postgresql, `9042` cassandra | database port (`postgresql`/`cassandra`) |
+| `--db-name` / `--db-user` / `--db-password` | `rnkr` | database credentials (`postgresql` only; each run creates and drops its own fresh schema) |
 | `-n`, `--listeners <N>` | `10` | spawn N message listeners, each bound to the named target `pingee0` … `pingee{N-1}` |
 | `-m`, `--senders <M>` | `1` | spawn M message pingers (senders): named `pinger0` … `pinger{M-1}` by default |
 | `--ephemeral` | off | pingers send from ephemeral reply ids (`ClusterNode::allocate`, one per pinger, RAII for the run) instead of the named `pingerX` ids |
@@ -54,24 +65,29 @@ timeout/error to **stderr** (counted as a failure):
 - **Named mode (default).** The pingers are the named targets `pinger0` …
   `pinger{M-1}`: domain ids the app *builds* — no allocation. A node may
   send as a domain id only while its view places that id on it (R-ID-4),
-  so at startup the app claims exactly the ids with
-  `view.owner(pingerX) == self` and starts one pinger task per claimed id.
-  The single-node stub view claims all M ids; on a multi-node cluster
-  each node would serve only its HRW subset — the mechanic this mode
-  validates. Pingers are **send-only**: ask answers routed back to the
-  placed `pingerX` id correlate in the requester's pending-ask table
-  (`msg_id`) and never touch the activation path, so no `pingerX` target is
-  ever activated.
+  so at startup each pinger is placed on the node whose view owns its id
+  (`view.owner(pingerX) == node`) and runs there. The single-node stub
+  view claims all M ids; on a multi-node cluster the pingers shard over
+  the nodes by HRW — the mechanic this mode validates. Pingers are
+  **send-only**: ask answers routed back to the placed `pingerX` id
+  correlate in the requester's pending-ask table (`msg_id`) and never
+  touch the activation path, so no `pingerX` target is ever activated.
 - **Ephemeral mode (`--ephemeral`).** Each pinger allocates one ephemeral
   target id (DESIGN § 3.1, `ClusterNode::allocate`) and holds the RAII
-  handle for its whole run.
+  handle for its whole run. On a multi-node cluster the allocations
+  round-robin over the nodes — every allocated id is placed on its
+  allocating node by construction.
 
 **Termination.** After K pings have been sent (shared counter across
 pingers), the pingers stop, the ephemeral handles drop (ephemeral mode),
-the node shuts down gracefully (DESIGN § 11), and the process exits.
+every node shuts down gracefully in reverse start order (DESIGN § 11),
+the per-run schema/keyspace is dropped (`postgresql`/`cassandra`), and
+the process exits.
 
 ## Output
 
+- stdout, first line: `backend <backend>, <count> node(s): <identity, …>`
+  (printed by `cluster.rs` once the cluster has formed)
 - stdout, one line per successful round trip (`<pinger>` is `pinger<m>` in
   named mode, `sender <m>` with `--ephemeral`):
   `seq <seq>  <pinger> → pingee<i>: pong in <ms> ms`
@@ -83,33 +99,47 @@ the node shuts down gracefully (DESIGN § 11), and the process exits.
 
 ## Spike environment (deliberate simplifications)
 
-- **one node / one process** — the view contains exactly this node
-- **loopback transport** — the `Transport` seam is filled with in-process
-  duplex streams (DESIGN § 8 establishment seam); frames run through the
-  full codec and handshake but never touch a socket, and the node needs no
-  listener (R-SNG-2)
-- **`StubStore`** — the single-node in-memory membership + lease pair
-  (DESIGN § 5): self-row membership, epoch-1 lease grants
+- **one process** — every node is a `ClusterNode` task in this process;
+  `--nodes N` runs N of them
+- **default backend: `stub` + loopback transport** — the single-node
+  mode: the `Transport` seam is filled with in-process duplex streams
+  (DESIGN § 8 establishment seam); frames run through the full codec and
+  handshake but never touch a socket, and the node needs no listener
+  (R-SNG-2). The `StubStore` pair gives self-row membership + epoch-1
+  grants (DESIGN § 5)
+- **multi-node backends run real loopback TCP** — `memory` (shared
+  in-process tables), `postgresql` and `cassandra` (live dev databases).
+  Each node reserves an ephemeral loopback port handed to both the store
+  (stamped into its membership row) and the builder's peer listener, so
+  peers dial the real bound port — the `tests/fabric_*.rs` pattern. Nodes
+  start sequentially and the harness waits for every view to hold every
+  member before pinging
+- **fresh schema/keyspace per run** (`clustard_bench_<pid>_<nanos>`) for
+  the live backends, dropped at teardown (best effort)
 - `Ownership::View` (default); no exclusive-lease path (Stage 4)
 
 ## Out of scope for this spike
 
-Multi-node clusters, TCP/TLS transports, Postgres store, churn (member
-join/leave mid-run), `Ownership::Exclusive` + `MsgCtx.epoch`, fan-out,
-receiver forwarding, metrics. These belong to the later stages of DESIGN
-§ 18. Named mode prefigures multi-node pinger sharding (each node claims
-its placement subset); the clustering ergonomics around it — e.g. only
-starting to ping once the topology has stabilized — are deliberately
-deferred to the multi-node spike with it.
+Churn (member join/leave mid-run), TLS, `Ownership::Exclusive` +
+`MsgCtx.epoch`, fan-out, receiver forwarding, metrics, and cross-process
+clusters (all nodes share one process). These belong to the later stages
+of DESIGN § 18. Named mode shards pingers across nodes by HRW placement;
+topology-stability ergonomics beyond the initial formation wait (e.g.
+re-claiming pingers if membership changes mid-run) are deliberately
+deferred.
 
 ## Running
 
 `ping` is a subcommand of the `benchmark` harness (tracing and CLI
-wiring live in `main.rs`; the spike logic in `ping.rs`):
+wiring live in `main.rs`; the spike logic in `ping.rs`, the cluster
+harness in `cluster.rs`):
 
 ```console
 $ cargo run --example benchmark                    # error: subcommand required
-$ cargo run --example benchmark -- ping            # 10 listeners, 1 named pinger (pinger0), 1 s, 10 pings
+$ cargo run --example benchmark -- ping            # stub: 10 listeners, 1 named pinger (pinger0), 1 s, 10 pings
 $ cargo run --example benchmark -- ping -k 50 -i 0.1 -m 4 -n 8 --timeout 1 -vv
 $ cargo run --example benchmark -- ping --ephemeral -m 4   # ephemeral reply ids instead of pinger0..pinger3
+$ cargo run --example benchmark -- ping --backend memory --nodes 3 -m 4   # 3-node in-process cluster over loopback TCP
+$ cargo run --example benchmark -- ping --backend postgresql --nodes 3    # live PG (127.0.0.1:15432 dev default)
+$ cargo run --example benchmark -- ping --backend cassandra --nodes 3     # live Cassandra (127.0.0.1:9042)
 ```

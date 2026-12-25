@@ -18,8 +18,10 @@ goes to the git log.
   module** (`core/`, `topology/`, `mapping/`, `serialization/`,
   `transport/`, `routing/`, `api/`), public API re-exported at the crate
   root. Stages 1–2 (DESIGN § 18) are implemented and green (coordination
-  core + ask/tell fabric; `benchmark` example runs ping/roundrobin on one
-  node over loopback). **Stage 3 landed 2026-12-24** (committed):
+  core + ask/tell fabric; `benchmark` example runs ping/roundrobin, by
+  default on one stub node over loopback, or as an in-process N-node
+  cluster over loopback TCP via `--backend memory|postgresql|cassandra
+  --nodes N`). **Stage 3 landed 2026-12-24** (committed):
   `PostgresStore` (feature `postgres`, default) implements
   both store traits from the `query/queries.toml` catalog; live backend
   suite `tests/postgres_store.rs` and three-node fabric suites

@@ -6,7 +6,7 @@
 //! `hello {seq}` it relays `hello {seq+1}` to target `(I+1) % N`. The run
 //! stops after K sends (token `hello 0` … `hello {K-1}`): the target
 //! holding the last send does not relay — it declares the ring complete
-//! and the harness shuts the node down. Induction: send `s` goes
+//! and the harness shuts the cluster down. Induction: send `s` goes
 //! `roundrobin{s % N}` → `roundrobin{(s+1) % N}`, so the ring laps every
 //! N sends.
 //!
@@ -15,12 +15,15 @@
 //! handler runs, so relay handlers never nest across the whole ring. The
 //! token carries its send number, so per-hop progress needs no shared
 //! state; the shared counters only aggregate the summary. Delivery is
-//! at-least-once, but on this single-node carrier Acks cannot be lost, so
-//! exactly one token circulates (duplicates would fork the ring — each
-//! copy still terminates at `seq == K-1` by the payload check).
+//! at-least-once, but on a loopback link Acks cannot be lost, so exactly
+//! one token circulates (duplicates would fork the ring — each copy still
+//! terminates at `seq == K-1` by the payload check).
 //!
-//! Everything runs in one process over the in-process loopback transport
-//! with the [`StubStore`] pair, like `ping`.
+//! Everything runs in one process: by default a single stub-backed node
+//! over the in-process loopback transport, like `ping`; `--backend
+//! memory|postgresql|cassandra [--nodes N]` runs a real cluster over
+//! loopback TCP (cluster.rs), each relay living on the node whose view
+//! hosts its target and relaying through **that node's** client.
 
 use std::{
     process::ExitCode,
@@ -32,18 +35,14 @@ use std::{
 };
 
 use clap::Args;
-use clustard::{
-    Client, ClusterNode, Config, Factory, LeaseStore, MembershipStore, MsgCtx, NodeIdentity,
-    StubStore, Target, TargetId,
-};
+use clustard::{Client, ClusterNode, Config, Factory, MsgCtx, Target, TargetId};
+
+use crate::cluster::{self, Cluster, ClusterOpts};
 
 /// The token payload word: a token is `hello {seq}`.
 const HELLO: &str = "hello";
 /// Ring target id prefix: target `n` is `roundrobin{n}`.
 const TARGET_PREFIX: &str = "roundrobin";
-/// The loopback carrier ignores the address; the stub store only stamps it
-/// into the membership row.
-const LOOPBACK_ADDR: &str = "loopback";
 
 /// Ring target id `roundrobin{index}`.
 fn roundrobin_target(index: usize) -> TargetId {
@@ -65,6 +64,10 @@ fn parse_seq(payload: &[u8]) -> Option<u64> {
 /// Options for the `roundrobin` subcommand.
 #[derive(Args, Debug)]
 pub(super) struct RoundRobinArgs {
+    /// backend and node-count options (`--backend`, `--nodes`, `--db-*`)
+    #[command(flatten)]
+    cluster: ClusterOpts,
+
     /// number of named ring targets: roundrobin0..roundrobin{N-1}
     #[arg(short = 'n', long, default_value_t = 10)]
     targets: usize,
@@ -108,10 +111,6 @@ struct RingRun {
     count: u64,
     /// Column width of the largest send number, for the stdout table.
     width: usize,
-    /// The node's client, set between `start` and the kick: relays can
-    /// only send once activated, and activation is caused by the first
-    /// token — which cannot arrive before the kick.
-    client: OnceLock<Arc<Client>>,
     /// Successfully Acked sends, kick included; `K` on a clean run.
     sent: AtomicU64,
     failed: AtomicU64,
@@ -130,15 +129,21 @@ impl RingRun {
     }
 }
 
-/// One ring relay: the `Target` handler of `roundrobin{index}`. On
-/// `hello {seq}` it relays `hello {seq+1}` to `(index + 1) % N` — unless
-/// `seq` is the last send, which completes the run.
+/// One ring relay: the `Target` handler of `roundrobin{index}`, on the
+/// node whose view hosts that target. On `hello {seq}` it relays
+/// `hello {seq+1}` to `(index + 1) % N` — unless `seq` is the last send,
+/// which completes the run.
 struct Relay {
     index: usize,
     /// This target's own id — the relay sends **as** the target that
     /// received the token (view placement hosts it here: R-ID-4).
     id: TargetId,
     run: Arc<RingRun>,
+    /// The hosting node's client, set by the node's factory between
+    /// start and the kick: relays can only send once activated, and
+    /// activation is caused by the first token — which cannot arrive
+    /// before the kick.
+    client: Arc<OnceLock<Arc<Client>>>,
 }
 
 #[async_trait::async_trait]
@@ -161,7 +166,7 @@ impl Target for Relay {
             self.run.done.notify_one();
             return;
         }
-        let Some(client) = self.run.client.get() else {
+        let Some(client) = self.client.get() else {
             eprintln!(
                 "{TARGET_PREFIX}{}: relay ran before the client was set",
                 self.index
@@ -207,10 +212,30 @@ impl Target for Relay {
     }
 }
 
-/// Create-or-refuse factory: activates exactly `roundrobin0`..`roundrobin
-/// {N-1}` and refuses every other shape (DESIGN § 3.1).
+/// Create-or-refuse factory for **one node**: activates exactly
+/// `roundrobin0`..`roundrobin{N-1}` and refuses every other shape
+/// (DESIGN § 3.1). The `client` slot carries *this node's* client — a
+/// relay may only send as its target while the hosting node's view
+/// hosts it (R-ID-4), so every node gets its own factory and
+/// [`attach`](Self::attach) fills the slot after the start, before the
+/// kick.
 struct RingFactory {
     run: Arc<RingRun>,
+    client: Arc<OnceLock<Arc<Client>>>,
+}
+
+impl RingFactory {
+    fn new(run: Arc<RingRun>) -> Self {
+        Self {
+            run,
+            client: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Attach `node`'s client for the relays this factory activates.
+    fn attach(&self, node: &Arc<ClusterNode>) {
+        self.client.set(node.client()).ok();
+    }
 }
 
 #[async_trait::async_trait]
@@ -227,6 +252,7 @@ impl Factory for RingFactory {
             index,
             id: target,
             run: Arc::clone(&self.run),
+            client: Arc::clone(&self.client),
         }))
     }
 }
@@ -290,57 +316,69 @@ pub(super) async fn run(args: RoundRobinArgs) -> ExitCode {
         ..base
     };
 
+    let node_count = match cluster::plan(&args.cluster) {
+        Ok(count) => count,
+        Err(err) => {
+            eprintln!("--nodes: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let run = Arc::new(RingRun {
         targets: args.targets,
         count: args.count,
         width: args.count.ilog10() as usize + 1,
-        client: OnceLock::new(),
         sent: AtomicU64::new(0),
         failed: AtomicU64::new(0),
         done: tokio::sync::Notify::new(),
     });
 
-    let store = Arc::new(StubStore::new(LOOPBACK_ADDR));
-    let membership: Arc<dyn MembershipStore> = store.clone();
-    let leases: Arc<dyn LeaseStore> = store;
-    let node = match ClusterNode::builder()
-        .identity(NodeIdentity::new("roundrobin-node"))
-        .advertise_addr(LOOPBACK_ADDR)
-        .stores(membership, leases)
-        .factory(Arc::new(RingFactory {
-            run: Arc::clone(&run),
-        }))
-        .loopback_transport()
-        .config(config)
-        .start()
-        .await
+    // One factory per node — each relay relays through its own node's
+    // client (R-ID-4), so the concrete handles stay here to attach.
+    let factories: Vec<Arc<RingFactory>> = (0..node_count)
+        .map(|_| Arc::new(RingFactory::new(Arc::clone(&run))))
+        .collect();
+    let cluster = match Cluster::start(
+        "roundrobin-node",
+        &args.cluster,
+        factories
+            .iter()
+            .map(|factory| Arc::clone(factory) as Arc<dyn Factory>)
+            .collect(),
+        config,
+    )
+    .await
     {
-        Ok(node) => node,
+        Ok(cluster) => cluster,
         Err(err) => {
-            eprintln!("node start failed: {err}");
+            eprintln!("{err}");
             return ExitCode::FAILURE;
         }
     };
     tracing::info!(
-        node = %node.identity(),
         targets = args.targets,
         count = args.count,
-        "node started"
+        nodes = node_count,
+        "cluster started"
     );
 
     // Must precede the kick: the first token activates `roundrobin1`,
-    // whose handler is built from this client.
-    if run.client.set(node.client()).is_err() {
-        eprintln!("client was set twice (bug)");
-        node.shutdown().await;
-        return ExitCode::FAILURE;
+    // whose relay is built from its node's client.
+    for (factory, node) in factories.iter().zip(&cluster.nodes) {
+        factory.attach(node);
     }
 
-    // Kick, then wait for the ring to run out (last token delivered) or
-    // break (a failed hop ends the run early — the single token is gone).
-    // The deadline only guards a lost token: every hop is Acked under
-    // `--timeout`, so a live chain always ends within K timeouts.
-    if kick(&node.client(), &run).await {
+    // The kick sends as `roundrobin0`, so it runs on the node whose
+    // view hosts that target (R-ID-4). Kick, then wait for the ring to
+    // run out (last token delivered) or break (a failed hop ends the
+    // run early — the single token is gone). The deadline only guards a
+    // lost token: every hop is Acked under `--timeout`, so a live chain
+    // always ends within K timeouts.
+    let Some(host) = cluster::host_of(&cluster.nodes, &roundrobin_target(0)).await else {
+        eprintln!("no node's view places {TARGET_PREFIX}0 on itself");
+        cluster.shutdown().await;
+        return ExitCode::FAILURE;
+    };
+    if kick(&host.client(), &run).await {
         let deadline = Duration::from_secs_f64(args.deadline);
         if tokio::time::timeout(deadline, run.done.notified())
             .await
@@ -354,7 +392,7 @@ pub(super) async fn run(args: RoundRobinArgs) -> ExitCode {
         }
     }
 
-    node.shutdown().await;
+    cluster.shutdown().await;
 
     // A clean run Acked exactly sends `0..K-1`; duplicates are capped.
     let sent = run.sent.load(Ordering::Relaxed).min(args.count);

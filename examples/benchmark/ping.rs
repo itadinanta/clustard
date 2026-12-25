@@ -1,16 +1,18 @@
-//! `ping` — the `benchmark` harness's single-node ask/tell spike
+//! `ping` — the `benchmark` harness's ask/tell spike
 //! (SPECIFICATION.md + DESIGN.md in this directory).
 //!
 //! N named ping listeners (`pingee0`..`pingee{N-1}`) answer `"ping"` asks with
 //! `"pong"`; M pingers ping a random listener per tick and log the
 //! round-trip latency. By default pingers send as **named** targets
-//! `pinger0`..`pinger{M-1}`, claimed by view placement (all of them on this
-//! single node — validating the R-ID-4 domain-id `from` check and replies
-//! routed back to a placed `from` id, the mechanic a multi-node run
-//! shards by HRW). `--ephemeral` opts back into per-pinger ephemeral
-//! reply ids allocated via `ClusterNode::allocate` (DESIGN § 3.1).
-//! Everything runs in one process over the in-process loopback transport
-//! with the [`StubStore`] pair.
+//! `pinger0`..`pinger{M-1}`, claimed by view placement (validating the
+//! R-ID-4 domain-id `from` check and replies routed back to a placed
+//! `from` id); `--ephemeral` opts back into per-pinger ephemeral reply
+//! ids allocated via `ClusterNode::allocate` (DESIGN § 3.1). Everything
+//! runs in one process: by default a single stub-backed node over the
+//! in-process loopback transport; `--backend memory|postgresql|cassandra
+//! [--nodes N]` runs a real cluster over loopback TCP (cluster.rs) and
+//! each pinger runs on the node its view places its id on — the
+//! placement sharding named mode exists to exercise.
 
 use std::{
     process::ExitCode,
@@ -22,11 +24,10 @@ use std::{
 };
 
 use clap::Args;
-use clustard::{
-    ClusterNode, Config, EphemeralTarget, Factory, LeaseStore, MembershipStore, MsgCtx,
-    NodeIdentity, StubStore, Target, TargetId,
-};
+use clustard::{ClusterNode, Config, EphemeralTarget, Factory, MsgCtx, Target, TargetId};
 use rand::{RngExt as _, SeedableRng as _};
+
+use crate::cluster::{self, Cluster, ClusterOpts};
 
 /// The ask payload the listeners answer to.
 const PING: &str = "ping";
@@ -42,10 +43,6 @@ const LISTENER_PREFIX: &str = "pingee";
 /// Named-mode pinger id prefix: pinger `m` sends as `pinger{m}`.
 const PINGER_PREFIX: &str = "pinger";
 
-/// The loopback carrier ignores the address; the stub store only stamps it
-/// into the membership row.
-const LOOPBACK_ADDR: &str = "loopback";
-
 /// Listener id `pingee{index}`.
 fn ping_target(index: usize) -> TargetId {
     TargetId::new(format!("{LISTENER_PREFIX}{index}").into_bytes())
@@ -60,6 +57,10 @@ fn pinger_target(index: usize) -> TargetId {
 /// Options for the `ping` subcommand.
 #[derive(Args, Debug)]
 pub(super) struct PingArgs {
+    /// backend and node-count options (`--backend`, `--nodes`, `--db-*`)
+    #[command(flatten)]
+    cluster: ClusterOpts,
+
     /// number of named listeners: pingee0..pingee{N-1}
     #[arg(short = 'n', long, default_value_t = 10)]
     listeners: usize,
@@ -263,95 +264,102 @@ pub(super) async fn run(args: PingArgs) -> ExitCode {
         ..base
     };
 
-    let store = Arc::new(StubStore::new(LOOPBACK_ADDR));
-    let membership: Arc<dyn MembershipStore> = store.clone();
-    let leases: Arc<dyn LeaseStore> = store;
-    let node = match ClusterNode::builder()
-        .identity(NodeIdentity::new("ping-node"))
-        .advertise_addr(LOOPBACK_ADDR)
-        .stores(membership, leases)
-        .factory(Arc::new(PingFactory {
-            listeners: args.listeners,
-        }))
-        .loopback_transport()
-        .config(config)
-        .start()
-        .await
-    {
-        Ok(node) => node,
+    let node_count = match cluster::plan(&args.cluster) {
+        Ok(count) => count,
         Err(err) => {
-            eprintln!("node start failed: {err}");
+            eprintln!("--nodes: {err}");
             return ExitCode::FAILURE;
         }
     };
-    tracing::info!(node = %node.identity(), "node started");
+    let factories: Vec<Arc<dyn Factory>> = (0..node_count)
+        .map(|_| {
+            Arc::new(PingFactory {
+                listeners: args.listeners,
+            }) as Arc<dyn Factory>
+        })
+        .collect();
+    let cluster = match Cluster::start("ping-node", &args.cluster, factories, config).await {
+        Ok(cluster) => cluster,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let nodes = &cluster.nodes;
 
     // The pingers' `from` identities: named `pingerX` ids claimed by
     // placement (default), or allocated ephemeral ids (`--ephemeral`).
-    let pingers: Vec<Pinger> = if args.ephemeral {
+    // Each pinger runs on the node that hosts its id (R-ID-4): the
+    // single-node view claims all of them, a multi-node run shards them
+    // by HRW; ephemeral pingers round-robin over the nodes (every
+    // allocated id is placed on its allocating node by construction,
+    // § 3.1).
+    let pingers: Vec<(Arc<ClusterNode>, Pinger)> = if args.ephemeral {
         let mut pingers = Vec::with_capacity(args.senders);
         for index in 0..args.senders {
+            let node = Arc::clone(&nodes[index % nodes.len()]);
             match node.allocate().await {
                 Ok(reply) => {
-                    tracing::info!(sender = index, reply = ?reply.id, "ephemeral reply id allocated");
-                    pingers.push(Pinger {
-                        label: format!("sender {index}"),
-                        from: reply.id.clone(),
-                        _reply: Some(reply),
-                    });
+                    tracing::info!(sender = index, reply = ?reply.id, node = %node.identity(), "ephemeral reply id allocated");
+                    pingers.push((
+                        node,
+                        Pinger {
+                            label: format!("sender {index}"),
+                            from: reply.id.clone(),
+                            _reply: Some(reply),
+                        },
+                    ));
                 }
                 Err(err) => {
                     eprintln!("sender {index}: allocate failed: {err}");
-                    node.shutdown().await;
+                    cluster.shutdown().await;
                     return ExitCode::FAILURE;
                 }
             }
         }
         pingers
     } else {
-        // Named pingers: this node claims exactly the `pingerX` ids its
-        // view places on it — the same placement test the client's
-        // `from`-hosting pre-flight applies (R-ID-4). The single-node
-        // stub view claims all of them; a multi-node run shards them by
-        // HRW and each node serves only its subset.
-        let view = node.view().await;
-        let me = node.identity();
+        // Named pingers: a node may send as a domain id only while its
+        // view places it there — the same placement test the client's
+        // `from`-hosting pre-flight applies (R-ID-4), so `host_of`
+        // picks each pinger's home node.
         let mut pingers = Vec::with_capacity(args.senders);
         for index in 0..args.senders {
             let id = pinger_target(index);
-            if view
-                .owner(&id)
-                .is_some_and(|owner| owner.node_id == me.node_id())
-            {
-                pingers.push(Pinger {
-                    label: format!("{PINGER_PREFIX}{index}"),
+            let Some(node) = cluster::host_of(nodes, &id).await else {
+                eprintln!("no node's view places pinger id {PINGER_PREFIX}{index} on itself");
+                cluster.shutdown().await;
+                return ExitCode::FAILURE;
+            };
+            let label = format!("{PINGER_PREFIX}{index}");
+            tracing::info!(
+                pinger = %label,
+                node = %node.identity(),
+                "named pinger claimed by view placement"
+            );
+            pingers.push((
+                node,
+                Pinger {
+                    label,
                     from: id,
                     _reply: None,
-                });
-            } else {
-                tracing::debug!(pinger = ?id, "not placed on this node; pinger not started");
-            }
+                },
+            ));
         }
         tracing::info!(
-            claimed = pingers.len(),
             senders = args.senders,
-            members = view.len(),
+            members = nodes.len(),
             "named pingers claimed by view placement"
         );
-        if pingers.is_empty() {
-            eprintln!("no named pinger id is placed on this node by the current view");
-            node.shutdown().await;
-            return ExitCode::FAILURE;
-        }
         pingers
     };
 
     let sent = Arc::new(AtomicU64::new(0));
     let failed = Arc::new(AtomicU64::new(0));
     let mut tasks = tokio::task::JoinSet::new();
-    for pinger in pingers {
+    for (node, pinger) in pingers {
         tasks.spawn(run_pinger(
-            Arc::clone(&node),
+            node,
             PingerOpts {
                 pinger,
                 listeners: args.listeners,
@@ -370,7 +378,7 @@ pub(super) async fn run(args: PingArgs) -> ExitCode {
         }
     }
 
-    node.shutdown().await;
+    cluster.shutdown().await;
 
     // Sends are exactly the distinct seq values below `count`.
     let pings = sent.load(Ordering::Relaxed).min(args.count);

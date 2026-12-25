@@ -1,8 +1,10 @@
 //! `benchmark` — clustard spike/benchmark harness. Tracing init and the
 //! clap wiring live here; each benchmark is a subcommand in its own
 //! module (`ping`: SPECIFICATION.md + DESIGN.md in this directory;
-//! `roundrobin`: spec in its module docs).
+//! `roundrobin`: spec in its module docs). `cluster` is the shared
+//! backend-selection / multi-node start-and-teardown harness.
 
+mod cluster;
 mod ping;
 mod roundrobin;
 
@@ -26,9 +28,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// single-node ping/pong ask/tell spike (SPECIFICATION.md)
+    /// ping/pong ask/tell spike (SPECIFICATION.md)
     Ping(ping::PingArgs),
-    /// single-node round-robin tell relay ring (module docs)
+    /// round-robin tell relay ring (module docs)
     #[command(name = "roundrobin")]
     RoundRobin(roundrobin::RoundRobinArgs),
 }
