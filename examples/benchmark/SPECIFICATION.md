@@ -88,11 +88,17 @@ the process exits.
 
 - stdout, first line: `backend <backend>, <count> node(s): <identity, …>`
   (printed by `cluster.rs` once the cluster has formed)
+- stdout, `--ephemeral` only, once per pinger before the run:
+  `sender <m> (<node identity>): ephemeral reply id <target debug>` —
+  the ephemeral id is a binary blob, so it appears once here rather than
+  on every ping line
 - stdout, one line per successful round trip (`<pinger>` is `pinger<m>` in
-  named mode, `sender <m>` with `--ephemeral`):
-  `seq <seq>  <pinger> → pingee<i>: pong in <ms> ms`
+  named mode, `sender <m>` with `--ephemeral`; each endpoint id is
+  annotated with the `name@boot_id` identity of its hosting node — the
+  sender's own node, the receiver's owner per the sender's routing view):
+  `seq <seq>  <pinger>(<sender node>) → pingee<i>(<receiver node>): pong in <ms> ms`
 - stderr, one line per failed send: `…: no pong: <error>` (or unexpected
-  reply)
+  reply), with the same node annotations
 - stdout, final summary: `<K> pings sent, <failed> failed`
 - exit code: `0` iff every ping got its pong, `1` otherwise (or on
   startup failure)

@@ -187,7 +187,10 @@ struct PingerOpts {
 }
 
 /// One pinger: ping a random listener per tick and log the round-trip
-/// latency (stdout) or the failure (stderr), under the pinger's label.
+/// latency (stdout) or the failure (stderr), under the pinger's label,
+/// with each endpoint's target id annotated by the `name@boot_id` of
+/// the node hosting it (sender: this node; receiver: the owner per this
+/// node's routing view).
 async fn run_pinger(
     node: Arc<ClusterNode>,
     opts: PingerOpts,
@@ -202,6 +205,7 @@ async fn run_pinger(
         _reply,
     } = opts.pinger;
 
+    let from_node = node.identity().to_string();
     let client = node.client();
     let mut ticker = tokio::time::interval(opts.interval);
     // SmallRng (Send): seeded from the thread entropy at task start.
@@ -214,6 +218,11 @@ async fn run_pinger(
         }
         let target_index: usize = rng.random_range(0..opts.listeners);
         let target = ping_target(target_index);
+        // Read the routing view *before* the timer: the measured
+        // round trip stays undistorted, and this is the view the send
+        // routes by.
+        let to_node = cluster::owner_id(&node, &target).await;
+        let endpoint = format!("{label}({from_node}) → {LISTENER_PREFIX}{target_index}({to_node})");
         let started = Instant::now();
         match client
             .ask_with(&from, target, PING_BYTES.to_vec())
@@ -221,19 +230,15 @@ async fn run_pinger(
             .await
         {
             Ok(pong) if pong == PONG_BYTES => println!(
-                "seq {seq:>3}  {label} → {LISTENER_PREFIX}{target_index}: {PONG} in {:.3} ms",
+                "seq {seq:>3}  {endpoint}: {PONG} in {:.3} ms",
                 started.elapsed().as_secs_f64() * 1e3
             ),
             Ok(other) => {
-                eprintln!(
-                    "seq {seq:>3}  {label} → {LISTENER_PREFIX}{target_index}: unexpected reply {other:?}, expected {PONG}"
-                );
+                eprintln!("seq {seq:>3}  {endpoint}: unexpected reply {other:?}, expected {PONG}");
                 failed.fetch_add(1, Ordering::Relaxed);
             }
             Err(err) => {
-                eprintln!(
-                    "seq {seq:>3}  {label} → {LISTENER_PREFIX}{target_index}: no {PONG}: {err}"
-                );
+                eprintln!("seq {seq:>3}  {endpoint}: no {PONG}: {err}");
                 failed.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -300,6 +305,14 @@ pub(super) async fn run(args: PingArgs) -> ExitCode {
             let node = Arc::clone(&nodes[index % nodes.len()]);
             match node.allocate().await {
                 Ok(reply) => {
+                    // The ephemeral id is binary; print it once per
+                    // pinger (the per-ping lines use the `sender N`
+                    // alias + node identity to stay readable).
+                    println!(
+                        "sender {index} ({}): ephemeral reply id {:?}",
+                        node.identity(),
+                        reply.id
+                    );
                     tracing::info!(sender = index, reply = ?reply.id, node = %node.identity(), "ephemeral reply id allocated");
                     pingers.push((
                         node,

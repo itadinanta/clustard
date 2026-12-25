@@ -378,6 +378,17 @@ pub(super) async fn host_of(
     None
 }
 
+/// The `name@boot_id` identity of the node the current view of `node`
+/// hosts `target` on (`?` if the view places it nowhere). Read the
+/// **sending** node's view: it is the routing decision the send follows.
+pub(super) async fn owner_id(node: &ClusterNode, target: &TargetId) -> String {
+    let view = node.view().await;
+    match view.owner(target) {
+        Some(member) => format!("{}@{}", member.node_id, member.boot_id),
+        None => "?".to_owned(),
+    }
+}
+
 /// Start one node around an already-built store handle: `addr` is both
 /// the store's advertise address and the TCP peer listener the builder
 /// binds (`None` = the loopback carrier, stub only).
