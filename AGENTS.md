@@ -14,13 +14,13 @@ goes to the git log.
 
 ## Status (as of 2026-12-24)
 
-- Single crate `clustard` v0.3.0, edition 2024, **one directory per
+- Single crate `clustard` v0.4.0, edition 2024, **one directory per
   module** (`core/`, `topology/`, `mapping/`, `serialization/`,
   `transport/`, `routing/`, `api/`), public API re-exported at the crate
   root. Stages 1–2 (DESIGN § 18) are implemented and green (coordination
   core + ask/tell fabric; `benchmark` example runs ping/roundrobin, by
   default on one stub node over loopback, or as an in-process N-node
-  cluster over loopback TCP via `--backend memory|postgresql|cassandra
+  cluster over loopback TCP via `--backend memory|postgresql|cassandra|redis
   --nodes N`). **Stage 3 landed 2026-12-24** (committed):
   `PostgresStore` (feature `postgres`, default) implements
   both store traits from the `query/queries.toml` catalog; live backend
@@ -44,7 +44,14 @@ goes to the git log.
   `tests/fabric_memory.rs` (three memory-backed nodes over loopback TCP:
   ping/roundrobin ports **plus the churn cases** — crash reroute after
   membership TTL via a test-local `Crashable` store handle, and
-  stale-view `Nack(NotOwner)` → view refresh → retry).
+  stale-view `Nack(NotOwner)` → view refresh → retry). **`RedisStore`
+  landed 2026-12-25** (feature `redis`, default; DESIGN § 20): redis-rs
+  (`ConnectionManager`), Lua CAS scripts + native `PX` expiry + `GETEX`
+  renew, keyspace = the numeric db in the URL (no key prefix), catalog
+  section `redis.cluster.statements`; live suites `tests/redis_store.rs`
+  + `tests/fabric_redis.rs`, env-gated `CLUSTARD_REDIS_TEST=1` (default
+  `127.0.0.1:6379`, dev container `clustard-valkey` with
+  `--databases 32`).
   Quality gates (`test`, `clippy --all-targets`, `fmt --check`, rustdoc
   `-D warnings`, both with and without default features) pass.
 - The design's two halves: Layer 1 (coordination core) is a **port** of
@@ -168,7 +175,9 @@ clarifications 2026-12-22, mechanics in DESIGN.md):
   `cargo fmt --check`, `RUSTDOCFLAGS=-D warnings cargo doc`. Live suites
   env-gated: `CLUSTARD_POSTGRES_TEST=1` (port via env, default 15432),
   `CLUSTARD_CASSANDRA_TEST=1` (`CLUSTARD_CASSANDRA_HOST`/`_PORT`,
-  default 127.0.0.1:9042).
+  default 127.0.0.1:9042), `CLUSTARD_REDIS_TEST=1`
+  (`CLUSTARD_REDIS_HOST`/`_PORT`, default 127.0.0.1:6379, server needs
+  `--databases 32`).
 - Throwaway scripts/temp files go in `target/claude/workspace/<YYYYMMDD_hhmmss_iii>/`,
   not `/tmp`.
 - Web search: built-in `websearch` tool (exa) first; fall back to the
@@ -186,6 +195,12 @@ clarifications 2026-12-22, mechanics in DESIGN.md):
   started via `run-cassandra.sh` there), listening on `127.0.0.1:9042`.
   Data expendable; live suites auto-create a fresh keyspace per test and
   drop it at the end.
+- **Dev Valkey**: container `clustard-valkey` (`valkey/valkey:8.1`),
+  `docker run -d --name clustard-valkey -p 127.0.0.1:6379:6379
+  --restart unless-stopped valkey/valkey:8.1 --save '' --appendonly no
+  --databases 32`. Data expendable; the numeric db *is* the keyspace —
+  suites flush a fresh db per test (store 1–16, fabric 17–32, db 0 left
+  untouched; the `benchmark` example occupies db 15).
 - **framebox** (deployment target, GitOps via `../iac` — Argo CD
   auto-sync + prune + selfHeal, every change through a git commit): k3s
   single node; registry `framebox:5000` (plain HTTP); CloudNativePG

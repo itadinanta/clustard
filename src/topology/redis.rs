@@ -154,13 +154,14 @@ impl RedisStore {
 
     /// Connects and stamps the advertise address in one step.
     pub async fn connect_with(config: &RedisConfig, address: &str) -> Result<Self> {
+        const CONNECT: &str = "connect";
         let scripts = Scripts::build()?;
         let client = Client::open(config.url.as_str())
-            .map_err(|err| store_err("connect", &config.url, &err))?;
+            .map_err(|err| store_err(CONNECT, &config.url, &err))?;
         let mut conn = client
             .get_connection_manager()
             .await
-            .map_err(|err| store_err("connect", &config.url, &err))?;
+            .map_err(|err| store_err(CONNECT, &config.url, &err))?;
         let pong: String = redis::cmd("PING")
             .query_async(&mut conn)
             .await
@@ -185,8 +186,14 @@ impl RedisStore {
         format!("{MEMBER_PREFIX}{node_id}")
     }
 
+    /// The `\n`-joined field pair both value layouts use (member:
+    /// boot id + address, lease: node id + boot id).
+    fn pair(first: impl std::fmt::Display, second: impl std::fmt::Display) -> String {
+        format!("{first}{FIELD_SEP}{second}")
+    }
+
     fn member_value(&self, me: &NodeIdentity) -> String {
-        format!("{}{FIELD_SEP}{}", me.boot_id(), self.address)
+        Self::pair(me.boot_id(), &self.address)
     }
 
     fn lease_key(target: &TargetId) -> String {
@@ -198,7 +205,7 @@ impl RedisStore {
     }
 
     fn holder_value(me: &NodeIdentity) -> String {
-        format!("{}{FIELD_SEP}{}", me.node_id(), me.boot_id())
+        Self::pair(me.node_id(), me.boot_id())
     }
 
     /// TTL in whole milliseconds, rounded **up**, never 0 (a 0 `PX` is

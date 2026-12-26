@@ -731,13 +731,19 @@ pub mod redis {
         db
     }
 
+    /// The URL selecting db `db` on `server` — the numeric db *is* the
+    /// keyspace (DESIGN § 20).
+    fn db_url(server: &str, db: u8) -> String {
+        format!("redis://{server}/{db}")
+    }
+
     /// A store connected over `db` (flushed up front so the test owns a
     /// clean keyspace; the address is stamped into this node's
     /// membership row).
     pub async fn connect_store(server: &str, db: u8, address: &str) -> RedisStore {
         let store = RedisStore::connect_with(
             &RedisConfig {
-                url: format!("redis://{server}/{db}"),
+                url: db_url(server, db),
             },
             address,
         )
@@ -750,7 +756,7 @@ pub mod redis {
     /// Teardown via a raw driver connection (the store owns its
     /// connection and exposes no keyspace-management surface).
     pub async fn flush_db(server: &str, db: u8) {
-        let client = redis::Client::open(format!("redis://{server}/{db}")).expect("open url");
+        let client = redis::Client::open(db_url(server, db)).expect("open url");
         let mut con = client.get_connection_manager().await.expect("cleanup conn");
         let _: () = redis::cmd("FLUSHDB")
             .query_async(&mut con)

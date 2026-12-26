@@ -28,6 +28,10 @@ use common::{
 
 const NODE_NAMES: [&str; 3] = ["node-1", "node-2", "node-3"];
 
+/// Assert messages shared by the two ping scenarios.
+const TASK_PANIC: &str = "pinger task panicked";
+const BUDGET_DONE: &str = "the whole ping budget ran";
+
 /// The fabric-suite block of test dbs (see `common::redis`).
 const DB_BASE: u8 = 17;
 
@@ -114,11 +118,11 @@ async fn ping_named_three_nodes() {
         ));
     }
     while let Some(joined) = tasks.join_next().await {
-        assert!(joined.is_ok(), "pinger task panicked");
+        assert!(joined.is_ok(), "{TASK_PANIC}");
     }
 
     assert_eq!(stats.failed(), 0, "every cross-node ask answered pong");
-    assert_eq!(stats.sent(COUNT), COUNT, "the whole ping budget ran");
+    assert_eq!(stats.sent(COUNT), COUNT, "{BUDGET_DONE}");
     for node in &nodes {
         node.shutdown().await;
     }
@@ -163,7 +167,7 @@ async fn ping_ephemeral_three_nodes() {
         ));
     }
     while let Some(joined) = tasks.join_next().await {
-        assert!(joined.is_ok(), "pinger task panicked");
+        assert!(joined.is_ok(), "{TASK_PANIC}");
     }
 
     assert_eq!(
@@ -171,7 +175,7 @@ async fn ping_ephemeral_three_nodes() {
         0,
         "every ephemeral cross-node ask answered pong"
     );
-    assert_eq!(stats.sent(COUNT), COUNT, "the whole ping budget ran");
+    assert_eq!(stats.sent(COUNT), COUNT, "{BUDGET_DONE}");
     for node in &nodes {
         node.shutdown().await;
     }

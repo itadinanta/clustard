@@ -40,6 +40,10 @@ const DEFAULT_POSTGRES_PORT: u16 = 15432;
 const DEFAULT_CASSANDRA_PORT: u16 = 9042;
 const DEFAULT_REDIS_PORT: u16 = 6379;
 
+/// Dev database name/user/password for the postgresql backend (the
+/// rnkr-rs compose instance; its cluster data is expendable).
+const DEV_DB: &str = "rnkr";
+
 /// The db the `redis` benchmark run occupies (flushed before the run and
 /// at teardown). The db *is* the namespace (DESIGN § 20); 15 exists on
 /// any server at the stock `--databases 16` and is disjoint from the
@@ -105,15 +109,15 @@ pub(super) struct ClusterOpts {
 
     /// database name for the postgresql backend (each run creates and
     /// drops its own fresh schema in it)
-    #[arg(long, value_name = "NAME", default_value = "rnkr")]
+    #[arg(long, value_name = "NAME", default_value = DEV_DB)]
     pub(super) db_name: String,
 
     /// database user for the postgresql backend
-    #[arg(long, value_name = "USER", default_value = "rnkr")]
+    #[arg(long, value_name = "USER", default_value = DEV_DB)]
     pub(super) db_user: String,
 
     /// database password for the postgresql backend
-    #[arg(long, value_name = "PASSWORD", default_value = "rnkr")]
+    #[arg(long, value_name = "PASSWORD", default_value = DEV_DB)]
     pub(super) db_password: String,
 }
 
@@ -301,9 +305,7 @@ impl Cluster {
                                 &addr,
                             )
                             .await
-                            .map_err(|err| {
-                                format!("{}: connect: {err}", node_name(name_base, index + 1))
-                            })?,
+                            .map_err(|err| connect_err(&node_name(name_base, index + 1), err))?,
                         );
                         nodes.push(
                             start_node(
@@ -341,9 +343,7 @@ impl Cluster {
                                 &addr,
                             )
                             .await
-                            .map_err(|err| {
-                                format!("{}: connect: {err}", node_name(name_base, index + 1))
-                            })?,
+                            .map_err(|err| connect_err(&node_name(name_base, index + 1), err))?,
                         );
                         nodes.push(
                             start_node(
@@ -376,7 +376,7 @@ impl Cluster {
                             RedisStore::connect_with(&RedisConfig { url: url.clone() }, &addr)
                                 .await
                                 .map_err(|err| {
-                                    format!("{}: connect: {err}", node_name(name_base, index + 1))
+                                    connect_err(&node_name(name_base, index + 1), err)
                                 })?,
                         );
                         nodes.push(
@@ -537,6 +537,12 @@ fn fresh_store_name() -> String {
         .expect("clock before the epoch")
         .as_nanos();
     format!("clustard_bench_{}_{nanos}", std::process::id())
+}
+
+/// The node-name-prefixed connect failure message shared by the live
+/// backend branches.
+fn connect_err(node: &str, err: impl std::fmt::Display) -> String {
+    format!("{node}: connect: {err}")
 }
 
 /// Node name `{base}-{index}` (1-based).
