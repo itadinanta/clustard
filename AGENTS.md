@@ -54,6 +54,14 @@ goes to the git log.
   `--databases 32`).
   Quality gates (`test`, `clippy --all-targets`, `fmt --check`, rustdoc
   `-D warnings`, both with and without default features) pass.
+- **2026-12-26: replicated-backend design landed (docs only, no code,
+  uncommitted).** DESIGN § 21 + REQUIREMENTS (R-MEM-7..10, R-SED-1..3,
+  R-LSE-7..8, R-TRN-8, R-TST-7, Q9) + this repo's own `docs/adr/` with
+  **clustard ADR-0001** (`0001-swim-engine-foca.md`, **Proposed**: foca
+  2.x as SWIM engine of an opt-in `ReplicatedStore`, feature `gossip`;
+  owner acceptance pending — see Q9). Unqualified "ADR-0001" elsewhere
+  still means the **parent** rnkr-rs ADR; the local one is always
+  "clustard ADR-0001".
 - The design's two halves: Layer 1 (coordination core) is a **port** of
   verified rnkr-rs code (Stage 1–2, its tests green 2026-12-17); Layer 2
   (ask/tell fabric) is **proposed**, unverified until its tests exist —
@@ -233,5 +241,7 @@ clarifications 2026-12-22, mechanics in DESIGN.md):
   `../rnkr-rs/docs/plans/2026-12-16-clustering-execution-plan.md` — the
   staged plan the parent followed (Stages 1–2 done there; Stage 3
   Cassandra becomes clustard's problem, DESIGN § 16).
+- `docs/adr/0001-swim-engine-foca.md` — clustard's own first ADR
+  (Proposed): SWIM engine selection for the § 21 replicated backend.
 - `../rnkr-rs/AGENTS.md` — the parent project's full handover (its
   leaderboard/engine/WAL content is deliberately absent here).
