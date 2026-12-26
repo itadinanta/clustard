@@ -4,12 +4,14 @@ Date: 2026-12-26
 
 ## Status
 
-Proposed (2026-12-26). The agent selected `foca` as the SWIM implementation
-for the replicated backend per the owner's brief of the same date ("Use the
-existing tell/ask/answer protocol as the transport … investigate existing
-implementation of replicated, non-persistent, caches and states on
-crates.io"; owner note same day: "the transport requirement can be waived,
-it's not a hard requirement"). **Awaiting owner acceptance.**
+Accepted (2026-12-26). The agent selected `foca` as the SWIM
+implementation for the replicated backend per the owner's brief of the
+same date ("Use the existing tell/ask/answer protocol as the transport …
+investigate existing implementation of replicated, non-persistent,
+caches and states on crates.io"; owner note same day: "the transport
+requirement can be waived, it's not a hard requirement"). **Owner
+accepted the same day** (commit of this file); the remaining open
+questions below stay with the owner (REQUIREMENTS Q9).
 
 Supersedes nothing. The parent decision
 `../../../rnkr-rs/docs/adr/0001-cluster-architecture.md` (D1: DB-table
@@ -44,7 +46,9 @@ verified that day): membership/gossip crates found were `foca`, `chitchat`,
 of an incomplete memberlist port), `saorsa-gossip-membership` (Saorsa/iroh
 stack), pubsub gossip (`libp2p-gossipsub`, `iroh-gossip`), and state
 libraries (`crdts`, `automerge`, `yrs`). Seed-discovery option: `kube`
-5.3.0 (K8s API) — deferred, see DESIGN § 21.5.
+5.3.0 (K8s API) — dropped with the owner's seed-model ruling of
+2026-12-26 (explicit `host:port` seed list + headless-Service DNS
+suffices; DESIGN § 21.5, R-SED-1..5).
 
 ## Considered options
 
@@ -163,7 +167,7 @@ replicated backend, wired as:
   digest-pull anti-entropy layered on top by clustard (foca reconciles
   membership, not arbitrary state).
 
-Agent-selected 2026-12-26 as **Proposed**, pending owner acceptance.
+Agent-selected 2026-12-26; **accepted by the owner the same day**.
 Rejected as engine: chitchat (transport/socket ownership, dependency and
 string-KV mismatch), swim/swimmer (maintenance), gossipsub/iroh (wrong
 layer), crdts/document-CRDTs (wrong abstraction for lease semantics),
@@ -196,8 +200,10 @@ part).
   redis) or default-off (new, experimental)?
 - Projection liveness: `Alive ∪ Suspect` (design default, flap-averse) or
   `Alive` only (faster exclusion)?
-- A `kube`-based seed source (label selector, RBAC `pods list`) in a later
-  iteration, or is headless-Service DNS + static list enough?
+- ~~A `kube`-based seed source…~~ **Resolved 2026-12-26**: the owner's
+  seed model (explicit `host:port` gossip addresses, R-SED-1..3) plus
+  verified headless-Service compatibility (R-SED-5, DESIGN § 21.5) make
+  the kube-API source unnecessary; dropped.
 - UDP as an alternate gossip carrier later (the `Runtime` seam keeps it
   open; the § 21.4 TCP decision is revisitable without touching the state
   plane).
@@ -205,7 +211,7 @@ part).
 ## References
 
 - DESIGN § 21 (replicated backend mechanics), § 18 Stage 5; REQUIREMENTS
-  R-MEM-7..10, R-SED-1..3, R-LSE-7..8, R-TRN-8, R-TST-7, Q9.
+  R-MEM-7..10, R-SED-1..5, R-LSE-7..8, R-TRN-8, R-TST-7, Q9.
 - Parent ADR: `../../../rnkr-rs/docs/adr/0001-cluster-architecture.md`
   (D1 stays Accepted for the default posture).
 - foca: <https://caio.co/de/foca>, <https://docs.rs/foca> (2.0.0,

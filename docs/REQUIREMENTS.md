@@ -3,8 +3,9 @@
 Status: draft for owner review (2026-12-21; revised 2026-12-22 with the
 owner's target-party model, allocation and activation clarifications;
 revised 2026-12-26 with the replicated-backend requirements — R-MEM-7..10,
-R-SED-1..3, R-LSE-7..8, R-TRN-8, R-TST-7, Q9; DESIGN § 21, clustard
-ADR-0001).
+R-SED-1..5, R-LSE-7..8, R-TRN-8, R-TST-7, Q9; DESIGN § 21, clustard
+ADR-0001 **Accepted** 2026-12-26; same-day owner ruling narrowing the
+seed model — R-SED-1..3).
 Sources: the initial constraints and the clustering layer of `../../rnkr-rs`
 (`rnkr-cluster`, verified through Stage 2, 2026-12-17; parent decision
 ADR-0001 there). Requirements marked **[inherited]** are carried over from
@@ -57,7 +58,7 @@ Not goals in v1 (each gets re-evaluation, § 15):
 - No gossip membership **by default** — the DB-table model is inherited
   (parent ADR-0001 D1) and stays the default, strict path. A gossip
   (SWIM/foca) **opt-in replicated backend** is designed in DESIGN § 21
-  and governed by clustard ADR-0001; R-MEM-7..9 and R-SED-1..3 apply
+  and governed by clustard ADR-0001; R-MEM-7..10 and R-SED-1..5 apply
   only under it.
 - No lightweight non-member clients (a client that talks to the cluster
   without being a member with a routable reply identity).
@@ -145,24 +146,49 @@ these are deliberate deviations from R-MEM-1/2/5, not restatements):
   tombstones (§ 21.2/§ 21.3); crash departure is detector-confirmed
   death in O(log N) rounds.
 
-Seeds and bootstrap (replicated backend only, **[proposed]**):
+Seeds and bootstrap (replicated backend only; owner ruling 2026-12-26
+narrowing the first draft):
 
-- **R-SED-1 [new]** The seed set is either a **static address list**
-  (dev/CI/multi-process-on-one-host) or a **DNS name** resolved to
-  A/AAAA records — the Kubernetes **headless Service** record set is the
-  zero-RBAC reference discovery mechanism (kubelet maintains it from
-  Endpoints). Resolution uses `std::net::ToSocketAddrs` on
-  `spawn_blocking` — no new dependency; re-resolved on a config
-  interval, new addresses trigger a join attempt. A `kube`-API seed
-  source (label selector, RBAC cost) is a recorded later option, not v1.
-- **R-SED-2 [new]** With no seeds configured, no seeds reachable, or an
-  empty DNS answer, the node forms a **singleton cluster** and keeps
-  retrying — cold start and full-cluster-restart self-heal without
-  operator action.
-- **R-SED-3 [new]** A joiner converges to the cluster's full lease
+- **R-SED-1 [new]** Seeds are an explicit list of **`host:port`
+  addresses of the dedicated gossip listener** (R-TRN-8). `host` is a
+  DNS name or an IPv4 address; IPv6 literals in the bracketed
+  `[addr]:port` form are supported. One resolver path
+  (`std::net::ToSocketAddrs` on `spawn_blocking`, no new dependency)
+  covers all forms and both address families; a hostname's whole answer
+  set becomes seed candidates. Example CLIs expose
+  `--seed host:port` (repeatable) and CSV `--seeds host:port,host:port`
+  (clap). No other seed source (the draft's `kube`-API option is
+  dropped — R-SED-5 makes headless DNS sufficient in-cluster).
+- **R-SED-2 [new]** Seeds are **onboarding-only**: first connection
+  after start, and re-connect after full isolation. While joining,
+  unreachable seeds are **retried forever** (re-resolving each attempt).
+  Once joined, seed discovery is **suspended**; it **resumes** only when
+  the node loses connectivity to every other member (projection shrinks
+  to self-only). Steady-state connectivity is SWIM's job, not the seed
+  list's.
+- **R-SED-3 [new]** A node may list **itself** as a seed: entries that
+  resolve to the node's own gossip advertise address are removed from
+  the list at startup and the removal is **logged**. If the list is
+  empty, or holds only self after removal, the node runs the **Stub
+  backend** (single-node, R-SNG-1) — this substitution is decided **only
+  before discovery has started for the first time**. After discovery has
+  started, the node never reverts: an unreachable cluster means gossip
+  singleton with infinite retry, never a mid-session swap of lease
+  semantics.
+- **R-SED-4 [new]** A joiner converges to the cluster's full lease
   table via the § 21.3 digest pull (catch-up), not only incremental
   broadcasts: after SWIM join, an anti-entropy round with any live peer
   transfers the entries the joiner lacks.
+- **R-SED-5 [new]** The seed model is **headless-Service compatible**
+  (k8s docs verified 2026-12-26, DESIGN § 21.5): a lookup of
+  `<svc>.<ns>.svc.cluster.local` returns **all** selected pods' IPs
+  (consumed as a set / round-robin — joining through any one candidate
+  is enough); records gate on pod readiness unless
+  `publishNotReadyAddresses: true` (recommended for the gossip
+  service); the node identifies **self** by exact IP:port equality
+  against its own gossip advertise address (`status.podIP` downward API
+  + gossip port), so self appearing in the answer set is filtered per
+  R-SED-3 with no name parsing.
 
 ## 6. Placement — R-PLC
 
@@ -414,7 +440,8 @@ advertise address):
 | swim suspicion timeout | 4 s |
 | state anti-entropy interval | 1 s |
 | lease re-broadcast interval | = lease renew interval |
-| seed refresh interval | 30 s |
+| seeds | list of `host:port` gossip addresses; empty/self-only at startup ⇒ Stub backend (R-SED-3) |
+| seed retry backoff | initial 1 s, cap 30 s; retried forever while joining / re-joining |
 | gossip connect timeout | = connect timeout |
 
 ## 13. Quality gates — R-TST
@@ -505,14 +532,17 @@ advertise address):
   communication, authentication)? If adopted, which header scheme binds
   to node identity, and does mTLS ride in via the HTTPS carrier or the
   raw-TCP TLS variant (Q5, R-TRN-7)?
-- **Q9** Replicated backend (DESIGN § 21, clustard ADR-0001) — owner
-  calls needed: (a) accept **foca** as SWIM engine (ADR is Proposed)?
-  (b) ship feature `gossip` **default-on** (consistency with the store
-  backends) or default-off while experimental? (c) liveness projection
-  `Alive ∪ Suspect` (design default, flap-averse) or `Alive`-only
-  (faster exclusion)? (d) headless-Service DNS + static seeds enough,
-  or schedule the `kube`-API seed source? (e) is the **UDP** gossip
-  carrier worth keeping on the roadmap (the `Runtime` seam allows it;
-  the TCP design is unaffected either way)? (f) confirm the § 21.1
-  posture that `Ownership::Exclusive` is advisory under partition with
-  this backend (strict fencing ⇒ store backend)?
+- **Q9** Replicated backend (DESIGN § 21, clustard ADR-0001). Resolved
+  2026-12-26: **(a) foca accepted** (owner, ADR committed); the seed
+  model narrowed by owner ruling (R-SED-1..5 — explicit `host:port`
+  list, retry-forever join, self-removal, pre-discovery-only stub
+  fallback) and the headless-Service compatibility question **investigated
+  and confirmed** (R-SED-5) — so the `kube`-API seed source is dropped.
+  Owner calls still open: **(b)** ship feature `gossip` **default-on**
+  (consistency with the store backends) or default-off while
+  experimental? **(c)** liveness projection `Alive ∪ Suspect` (design
+  default, flap-averse) or `Alive`-only (faster exclusion)? **(d)** is
+  the **UDP** gossip carrier worth keeping on the roadmap (the `Runtime`
+  seam allows it; the TCP design is unaffected either way)? **(e)**
+  confirm the § 21.1 posture that `Ownership::Exclusive` is *advisory*
+  under partition with this backend (strict fencing ⇒ store backend)?

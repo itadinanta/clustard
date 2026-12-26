@@ -641,7 +641,8 @@ clustard/
         mod.rs          # both trait impls + gossip service spawn
         swim.rs         # foca Identity/Codec/Runtime, member projection
         state.rs        # lease replica: LWW merge, floors, digests
-        seeds.rs        # SeedSource + resolver seam (static / DNS)
+        seeds.rs        # seed list (host:port), resolver seam,
+                        # self-filter, stub fallback decision
     mapping/            # target → node mapping
       view.rs           # ClusterView, HRW score, content hash (+ golden tests)
       lease.rs          # LeaseStore trait (target lease table), Epoch
@@ -784,7 +785,8 @@ Consequences:
 5. **Stage 5 — replicated backend** (§ 21, `[proposed]`, clustard
    ADR-0001): feature `gossip` + foca integration (`topology/replicated/`
    `swim.rs`: Identity/Codec/Runtime + member projection; `seeds.rs`:
-   static + headless-DNS `SeedSource`), then the lease replica
+   `seeds.rs`: seed list `host:port` with DNS names, self-filter,
+   stub fallback, join/re-join loop), then the lease replica
    (`state.rs`: LWW merge, epoch floors, re-broadcast, digest
    anti-entropy) on the gossip port (`routing/` reserved-target dispatch,
    second `Transport` listener), then the always-running suites
@@ -1001,7 +1003,7 @@ plus `epoch_floor: TargetId → Epoch` (max epoch ever seen for the target).
   *push* — every local write (acquire/renew/release/tombstone) enters the
   foca `BroadcastHandler` queue and rides probes/indirect probes
   (infection-style, reliable enough at fanout ≥ 3); *pull* — periodic
-  anti-entropy and **join catch-up** (R-SED-3): Ask with a digest =
+  anti-entropy and **join catch-up** (R-SED-4): Ask with a digest =
   content hash over the sorted lease rows (same length-prefixed
   xxh64 pattern as § 4, own pinned seed constant, distinct from the
   placement seed), Answer carries the rows the requester is missing or
@@ -1050,30 +1052,86 @@ nearly free:
 
 ### 21.5 Seeds and bootstrap (Kubernetes-friendly)
 
-`SeedSource` config:
+Owner ruling 2026-12-26 (narrows the first draft): seeds are an **explicit
+list of `host:port` addresses of the dedicated gossip listener** (§ 21.4)
+— no seed abstraction beyond the list, and the `kube`-API source of the
+first draft is dropped (headless-Service DNS below covers the in-cluster
+case within the address-list model).
 
-- `Static(Vec<SocketAddr>)` — dev, CI, multi-process-on-one-host
-  (`127.0.0.1:7901/…` posture, AGENTS environment).
-- `Dns { hostname, port }` — **headless Service** A/AAAA records
-  (`<svc>.<ns>.svc.cluster.local`): k8s populates the record set from
-  Endpoints (ready pods only) — a zero-RBAC, zero-API, kubelet-maintained
-  seed list. Resolution via `std::net::ToSocketAddrs` on
-  `spawn_blocking` (no new dependency), re-resolved every
-  `seed_refresh_interval`; any address not yet a known member triggers a
-  foca join. StatefulSet (`POD_NAME`, DESIGN § 2) + headless Service is
-  the reference deployment.
-- (Later option, not v1: `SeedSource::Api` via `kube` (v5.3.0) with a
-  label selector — costs RBAC + dependency; only if Endpoints gating
-  proves insufficient.)
+- **Config / CLI**: `seeds: Vec<String>`, each entry `host:port`. Example
+  CLIs expose both spellings (clap): repeated `--seed host:port` and CSV
+  `--seeds host:port,host:port`. The port is always the peer's **gossip**
+  listener port, never the fabric port.
+- **Host forms**: DNS name or IPv4 literal; IPv6 literals supported in
+  the bracketed `[addr]:port` form. One resolver path —
+  `std::net::ToSocketAddrs` on `spawn_blocking` (no new dependency) —
+  handles all three and returns IPv4 and IPv6 addresses alike (A and
+  AAAA). A hostname may resolve to several addresses; every resolved
+  `SocketAddr` is an individual seed candidate.
+- **Role — onboarding only**: seeds exist to make the **first**
+  connection (cold start) or the **re-connect** after the node has
+  become fully isolated, i.e. to obtain the initial cluster view. Once
+  joined, SWIM's own membership drives every connection; the seed list
+  is dormant.
+- **Lifecycle**:
+  - *Joining* (no peers): resolve names, attempt candidates with
+    backoff; **unreachable seeds are retried forever** (every attempt
+    re-resolves, so a headless-Service record set filling up as peers
+    start is picked up without extra machinery). First successful gossip
+    conversation = joined.
+  - *Joined*: **seed discovery suspended.**
+  - *Re-joining*: if the node loses connectivity to **every** other
+    member (projection shrinks to self-only), seed discovery **resumes**
+    — the self-heal path for full isolation and full-cluster restart.
+- **Self in the list**: a node may list itself; entries that resolve to
+  the node's **own gossip advertise address** are removed from the list
+  at startup, and the removal is logged.
+- **Stub fallback (single-node)**: if the seed list is empty, or holds
+  only self after removal, the node runs the **Stub backend** semantics
+  (R-SNG-1: members = self, epoch-1 grants) — the substitution is
+  decided **once at startup, before discovery has ever started**. After
+  discovery has started (any non-self seed), the node **never** falls
+  back mid-session: an unreachable cluster means gossip singleton +
+  infinite retry, never a mid-run swap of lease semantics under a live
+  application.
+- **Kubernetes headless Service — compatible (investigated 2026-12-26,
+  k8s docs)**: the in-cluster seed is one flag,
+  `--seed <svc>.<ns>.svc.cluster.local:7946`.
+  - A lookup of the headless Service name returns **all** selected pods'
+    IPs: "Unlike normal Services, this resolves to the set of IPs of all
+    of the Pods selected by the Service. Clients are expected to consume
+    the set or else use standard round-robin selection from the set"
+    (kubernetes.io, *DNS for Services and Pods*). There is no
+    "resolve *any one* node" query — and none is needed: SWIM joins
+    through any single reachable candidate; the rest of the set is free
+    redundancy.
+  - Records cover **ready** pods only unless the Service sets
+    `publishNotReadyAddresses: true` — recommended for the gossip
+    Service so the record set does not wait on application readiness.
+    The documented negative-DNS-caching lag for freshly started pods
+    (CoreDNS caches NXDOMAIN ~30 s; k8s *StatefulSet — Stable Network
+    ID*) is absorbed by the retry-forever join loop.
+  - **Self identification**: self appears in the record set once ready
+    (or always, with `publishNotReadyAddresses`); the node compares each
+    resolved address against its own gossip **advertise** address
+    (`status.podIP` via the downward API + gossip port, DESIGN § 2) —
+    exact IP:port equality, no name parsing needed. The StatefulSet
+    per-pod names (`web-<n>.<svc>.<ns>.svc`, and `POD_NAME` is known
+    locally) are an alternative spelling the IP comparison already
+    covers.
+  - Residual caveat: with NAT/port-mapping (dev docker-compose bridged
+    networking), a resolved self address may not textually equal the
+    advertise address; the self-filter then simply doesn't fire and the
+    node dials itself once per round — SWIM tolerates it (its own probe
+    addressed to its own identity), and multi-process dev setups
+    (`127.0.0.1:7901/…`) match exactly anyway.
 
-Bootstrap: no reachable seed / empty DNS ⇒ the node forms a **singleton**
-cluster and keeps retrying resolution (self-healing cold start and
-full-cluster-restart scenarios alike). Join convergence: SWIM membership
-plus the § 21.3 digest pull hands the whole lease table to the newcomer.
-Partition: each side converges to its own subset view (SWIM's indirect
-probes reduce false positives); the fabric's ordinary NACK-retry loop
-(§ 7) absorbs misroutes during divergence, and the § 21.1 lease caveats
-apply; on heal, identities and entries LWW-merge.
+Join convergence: SWIM membership plus the § 21.3 digest pull hands the
+whole lease table to the newcomer. Partition: each side converges to its
+own subset view (SWIM's indirect probes reduce false positives); the
+fabric's ordinary NACK-retry loop (§ 7) absorbs misroutes during
+divergence, and the § 21.1 lease caveats apply; on heal, identities and
+entries LWW-merge.
 
 ### 21.6 Configuration (new `GossipConfig`, joins the § 12 table)
 
@@ -1085,7 +1143,8 @@ apply; on heal, identities and entries LWW-merge.
 | swim suspicion timeout | 4 s |
 | state anti-entropy interval | 1 s |
 | lease re-broadcast interval | = lease renew interval (5 s) |
-| seed refresh interval | 30 s |
+| seeds | list of `host:port`; empty/self-only at startup ⇒ Stub fallback (§ 21.5) |
+| seed retry backoff | initial 1 s, cap 30 s; retried forever while joining / re-joining |
 | gossip connect timeout | = connect timeout (5 s) |
 
 Validation: suspicion timeout ≥ 2 × protocol interval; gossip_addr ≠ the
@@ -1104,7 +1163,7 @@ are `bytes` + `rand`, which move `rand` from dev-only to normal).
       mod.rs        # MembershipStore + LeaseStore impls, GossipService spawn
       swim.rs       # foca Identity/Codec/Runtime impls, member projection
       state.rs      # lease replica: LWW merge, epoch floors, digests
-      seeds.rs      # SeedSource + resolver seam (static / DNS)
+      seeds.rs      # seed list (host:port), resolver seam, self-filter
 ```
 
 ### 21.8 Tests (always-running — no external service exists to gate on)
@@ -1114,15 +1173,24 @@ gossip conns, tokio `test-util` clock): join + convergence to identical
 projections; crash → dead after the SWIM window; graceful leave →
 immediate; lease acquire/gossip/renew/release/tombstone round-trips;
 epoch-floor monotonicity across holder moves; late-joiner digest catch-up
-(R-SED-3); partition via handle gating (the `fabric_memory` `Crashable`
+(R-SED-4); partition via handle gating (the `fabric_memory` `Crashable`
 pattern) with post-heal LWW merge. `tests/fabric_replicated.rs`: the
 three-node ping/roundrobin + reroute suites re-pointed at
-`ReplicatedStore` — proof the backend is a drop-in. Seeds: static +
-injectable resolver unit tests; the DNS path is a resolver seam, not a
-test subject.
+`ReplicatedStore` — proof the backend is a drop-in. Seeds: unit tests on
+an injectable resolver seam (the resolver itself is not a test subject):
+self-filter + log, empty/self-only ⇒ stub fallback, join retries never
+give up, suspend-on-joined, resume on isolation (R-SED-2/3).
 
 ## 22. References
 
+- Kubernetes seed-model sources (§ 21.5, consulted 2026-12-26):
+  *DNS for Services and Pods* — headless Services resolve to the set of
+  IPs of all selected pods; records require readiness unless
+  `publishNotReadyAddresses: true`
+  (<https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/>);
+  *StatefulSets — Stable Network ID* — per-pod DNS
+  `$(podname).$(governing service domain)`, negative-caching caveat for
+  fresh pods (<https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/>).
 - Parent ADR: `../../rnkr-rs/docs/adr/0001-cluster-architecture.md`
   (D1/D2-c/D4 + refinements, Q1–Q5).
 - Port sources: `../../rnkr-rs/rnkr-cluster/src/`
