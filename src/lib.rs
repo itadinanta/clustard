@@ -7,13 +7,14 @@
 //! are implemented; the `benchmark` example
 //! (`cargo run --example benchmark -- ping`) runs the fabric end to end
 //! on one node, or an in-process N-node cluster over loopback TCP with
-//! `--backend memory|postgresql|cassandra --nodes N`. Stage 3's backends
-//! implement both store traits against live databases: `PostgresStore`
-//! (feature `postgres`, DESIGN § 14) and `CassandraStore` (feature
-//! `cassandra`, DESIGN § 19); `MemoryStore` (feature `test-util`) is the
-//! in-process test twin of the Postgres semantics on the tokio clock,
-//! powering the always-running `tests/memory_store.rs` and
-//! `tests/fabric_memory.rs` suites.
+//! `--backend memory|postgresql|cassandra|redis --nodes N`. Stage 3's
+//! backends implement both store traits against live databases:
+//! `PostgresStore` (feature `postgres`, DESIGN § 14), `CassandraStore`
+//! (feature `cassandra`, DESIGN § 19) and `RedisStore` (feature `redis`,
+//! DESIGN § 20); `MemoryStore` (feature `test-util`) is the in-process
+//! test twin of the Postgres semantics on the tokio clock, powering the
+//! always-running `tests/memory_store.rs` and `tests/fabric_memory.rs`
+//! suites.
 //!
 //! The parties of messaging are **target ids, not nodes** (R-MSG-1):
 //! messages flow `from` → `target` as arbitrary binary payloads; nodes
@@ -29,7 +30,7 @@
 //!   [`MembershipStore`] (liveness by store-side TTL) and the backend
 //!   types ([`StubStore`], `MemoryStore` behind feature `test-util`,
 //!   `PostgresStore` behind feature `postgres`, `CassandraStore` behind
-//!   feature `cassandra`).
+//!   feature `cassandra`, `RedisStore` behind feature `redis`).
 //! - [`mapping`] — target → node: [`ClusterView`] pure rendezvous/HRW
 //!   placement (`owner(target) = argmax hash(member_name ‖ target bytes)`,
 //!   pinned seed + framing, content-hash change detection), plus the
@@ -80,3 +81,6 @@ pub use topology::{CassandraConfig, CassandraStore};
 
 #[cfg(feature = "postgres")]
 pub use topology::{ClusterSchema, PostgresStore};
+
+#[cfg(feature = "redis")]
+pub use topology::{RedisConfig, RedisStore};

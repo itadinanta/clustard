@@ -674,3 +674,87 @@ pub mod cassandra {
             .expect("drop test keyspace");
     }
 }
+
+// ---------------------------------------------------------------------------
+// live Redis/Valkey helpers (backend store suite + three-node fabric suite;
+// both skip — pass — unless `CLUSTARD_REDIS_TEST=1`)
+// ---------------------------------------------------------------------------
+
+/// Live-suite plumbing: env-gated server URL and a fresh **db** per test
+/// (the numeric db in the URL *is* the keyspace — nothing else on the
+/// server is touched). `CLUSTARD_REDIS_{HOST,PORT}` override the dev
+/// default (`127.0.0.1:6379`, the local `clustard-valkey` container; its
+/// data is expendable).
+///
+/// Each test takes the next db from its suite's block: the store suite
+/// uses `base = 1`, the fabric suite `base = 17` — disjoint, so the two
+/// test binaries running in parallel never share a keyspace, and db 0
+/// (the implicit one) stays untouched. The dev server must therefore run
+/// with `--databases 32` or more.
+#[cfg(feature = "redis")]
+pub mod redis {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use clustard::{RedisConfig, RedisStore};
+
+    /// Per-test db counter within this test binary (suites keep disjoint
+    /// bases; each suite has fewer tests than its block has dbs).
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// `host:port` from the env defaults, or `None` (skip) without
+    /// `CLUSTARD_REDIS_TEST`.
+    pub fn test_server() -> Option<String> {
+        if std::env::var_os("CLUSTARD_REDIS_TEST").is_none() {
+            eprintln!(
+                "skipping: set CLUSTARD_REDIS_TEST=1 to run against a live Redis/Valkey \
+                 (CLUSTARD_REDIS_HOST/PORT override 127.0.0.1:6379)"
+            );
+            return None;
+        }
+        let var =
+            |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_string());
+        Some(format!(
+            "{}:{}",
+            var("CLUSTARD_REDIS_HOST", "127.0.0.1"),
+            var("CLUSTARD_REDIS_PORT", "6379"),
+        ))
+    }
+
+    /// A db number unique within this binary (`base + counter`); the
+    /// suite blocks and the server's `--databases 32` keep it in range.
+    pub fn fresh_db(base: u8) -> u8 {
+        let db = base + SEQ.fetch_add(1, Ordering::Relaxed) as u8;
+        assert!(
+            db < 32,
+            "test db {db} out of range — start the server with --databases 32"
+        );
+        db
+    }
+
+    /// A store connected over `db` (flushed up front so the test owns a
+    /// clean keyspace; the address is stamped into this node's
+    /// membership row).
+    pub async fn connect_store(server: &str, db: u8, address: &str) -> RedisStore {
+        let store = RedisStore::connect_with(
+            &RedisConfig {
+                url: format!("redis://{server}/{db}"),
+            },
+            address,
+        )
+        .await
+        .expect("connect");
+        flush_db(server, db).await;
+        store
+    }
+
+    /// Teardown via a raw driver connection (the store owns its
+    /// connection and exposes no keyspace-management surface).
+    pub async fn flush_db(server: &str, db: u8) {
+        let client = redis::Client::open(format!("redis://{server}/{db}")).expect("open url");
+        let mut con = client.get_connection_manager().await.expect("cleanup conn");
+        let _: () = redis::cmd("FLUSHDB")
+            .query_async(&mut con)
+            .await
+            .expect("flush test db");
+    }
+}

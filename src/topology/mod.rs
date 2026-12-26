@@ -16,7 +16,10 @@ mod postgres;
 #[cfg(feature = "cassandra")]
 mod cassandra;
 
-#[cfg(any(feature = "postgres", feature = "cassandra"))]
+#[cfg(feature = "redis")]
+mod redis;
+
+#[cfg(any(feature = "postgres", feature = "cassandra", feature = "redis"))]
 mod catalog;
 
 pub use membership::{Member, MembershipStore};
@@ -30,3 +33,6 @@ pub use cassandra::{CassandraConfig, CassandraStore};
 
 #[cfg(feature = "postgres")]
 pub use postgres::{ClusterSchema, PostgresStore};
+
+#[cfg(feature = "redis")]
+pub use redis::{DEFAULT_URL, RedisConfig, RedisStore};

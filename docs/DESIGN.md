@@ -755,7 +755,9 @@ Consequences:
    `benchmark` example's ping (named + ephemeral) and roundrobin
    behaviors as assertions. The Cassandra backend (§ 19) landed the
    same day with its own live suites (`tests/cassandra_store.rs`,
-   `tests/fabric_cassandra.rs`, `CLUSTARD_CASSANDRA_TEST=1`).
+   `tests/fabric_cassandra.rs`, `CLUSTARD_CASSANDRA_TEST=1`), the Redis/
+   Valkey backend (§ 20) on 2026-12-25 (`tests/redis_store.rs`,
+   `tests/fabric_redis.rs`, `CLUSTARD_REDIS_TEST=1`).
 4. **Stage 4 — exclusive ownership + hardening**: `Ownership::Exclusive`,
    `MsgCtx.epoch`, lease-loss halt path, metrics/observability pass,
    rnkr-rs adoption spike behind a feature branch.
@@ -819,7 +821,72 @@ Verified behaviors (probe + live suite, all findings `[verified]`):
   backend); only the post-commit holder re-check overrides to
   LOCAL_QUORUM.
 
-## 20. References
+## 20. Redis/Valkey coordination store
+
+**[verified-in-clustard 2026-12-25]** The third backend: `RedisStore`
+(feature `redis`, driver `redis` = redis-rs with `ConnectionManager`)
+implements the same trait pair over one connection; the check-then-set
+transitions run as **Lua scripts** (`EVAL`/`EVALSHA`, auto-reload) and
+liveness uses **native key expiry** (`PX` TTLs, `GETEX` renew). Scripts
+and scan patterns live in the `redis.cluster.statements` catalog section
+of `query/queries.toml`. Verified live on Valkey 8.1
+(`tests/redis_store.rs`, `CLUSTARD_REDIS_TEST=1`, fresh db per test;
+three-node e2e in `tests/fabric_redis.rs`).
+
+The **keyspace is the numeric db in the URL**
+(`redis://host:port/<db>`, absent ⇒ 0) — there is **no key prefix**
+(owner ruling 2026-12-25): deployments isolate by db, nothing else on
+the server is touched. The layout (`\n`-joined fields, targets lower-hex
+because keys are binary-safe but line-oriented values stay parseable):
+
+```text
+member:<node_id>    <boot_id>\n<address>   -- PX TTL (liveness)
+lease:<target_hex>  <node_id>\n<boot_id>   -- PX TTL (single writer)
+epoch:<target_hex>  epoch i64              -- durable (no TTL)
+```
+
+The epoch needs its **own no-TTL key** for the same reason Cassandra
+needed its own table (§ 19): the lease key vanishes with its TTL and a
+re-insert would restart the lineage at 1 — "release deletes the lease,
+never the lineage". Unlike Cassandra's bounded LWT loop, all CAS
+transitions are **single scripts** the server executes atomically:
+`try_acquire` inspects and writes lease **and** epoch in one round-trip
+(own live lease ⇒ `PEXPIRE` + report current epoch; lease absent ⇒ bump
+lineage prev+1, or 1, and `SET … PX`; foreign live lease ⇒ `-1` ⇒
+`Ok(None)`), and `release`/`leave` are guarded `DEL`s (value-equality on
+the exact `\n`-joined pair, so a ghost incarnation never deletes its
+successor's row).
+
+Verified behaviors (live suite, all findings `[verified]`):
+
+- Liveness is the server's native expiry — keys are **physically gone**
+  after their PX deadline, the server's clock is the only clock
+  (R-MEM-1). TTLs are milliseconds rounded up, never `0` (the server
+  rejects it; same clamp rule as § 19's seconds).
+- Two **documented divergences** from the SQL twins follow from physical
+  deletion (both pinned by tests, both matching Cassandra's observable
+  behavior): an expired lease re-acquired by its *own incarnation*
+  **bumps** the epoch (the SQL stores keep the expired row and report
+  the old epoch), and a late `renew` finds nothing to revive. The
+  lineage stays monotonic either way — all fencing needs.
+- `GETEX` extends the native expiry in place (Redis ≥ 6.2 / Valkey).
+- Sweeps are `SCAN` (cursor, `COUNT 256`) + `MGET`: a key expiring
+  between `SCAN` and the read answers nil and is skipped — that *is*
+  store-side expiry observed mid-walk (R-MEM-2). `release_all` sweeps
+  `lease:*` and guarded-deletes each row (equality skips foreign rows).
+- Catalog mechanics shaped the Lua text: the `render()` guard rejects
+  leftover identifier-shaped `{…}` tokens, so the scripts use **no table
+  constructors** and interpolate nothing; `GET` appears only behind an
+  `EXISTS` guard (nil bulk replies inside `redis.call` avoided outright);
+  every script returns a single integer.
+- `connect` builds the catalog scripts, opens the `ConnectionManager`
+  (transparent reconnects) and validates with `PING`.
+- **Standalone server assumed**: the two-key acquire script requires
+  `lease:<hex>` and `epoch:<hex>` in the same hash slot, so Redis
+  Cluster mode would need hash tags — out of scope (same trusted-
+  network posture as § 19's single coordinator set).
+
+## 21. References
 
 - Parent ADR: `../../rnkr-rs/docs/adr/0001-cluster-architecture.md`
   (D1/D2-c/D4 + refinements, Q1–Q5).

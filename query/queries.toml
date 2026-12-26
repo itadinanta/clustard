@@ -249,3 +249,102 @@ CREATE TABLE IF NOT EXISTS {lease_epoch} (
 # not queryable after creation — the store probes it at connect.
 create_lease_boot_index = """
 CREATE INDEX IF NOT EXISTS {boot_index} ON {leases} (boot_id)"""
+
+# ---------------------------------------------------------------------------
+# Redis / Valkey coordination store (DESIGN § 20)
+# ---------------------------------------------------------------------------
+#
+# Lua scripts for the check-then-set transitions (atomic on the server)
+# plus the SCAN patterns that define the keyspace walk. Key names are
+# built in Rust from the same prefixes rendered here, so the layout and
+# the sweep can never drift apart.
+#
+# Constraints honored by every script below:
+# - no `{…}` identifier-shaped tokens anywhere (the catalog render()
+#   guard would flag them; Lua tables are therefore unused),
+# - `GET` only behind an `EXISTS` guard (nil bulk replies inside
+#   redis.call are avoided outright),
+# - integer return values only: verdict codes, never floats/status.
+#
+# ARGV conventions: TTLs are pre-rounded milliseconds (never 0 — the
+# Rust side clamps, the server would reject 0); the holder/member value
+# is the `\n`-joined identity pair documented in § 20.
+[redis.cluster.statements]
+
+# membership heartbeat: SET with PX — the native TTL is the liveness
+# deadline (R-MEM-1: store clock, refreshed each poll, no sweep).
+# KEYS[1] = member:<node_id>, ARGV[1] = <boot_id>\n<address>, ARGV[2] = ttl ms.
+member_upsert = """
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return 1"""
+
+# graceful leave: DEL only the row this exact incarnation wrote — an old
+# incarnation can never delete the row a newer one is heartbeating.
+# KEYS[1] = member:<node_id>, ARGV[1] = <boot_id>\n<address>.
+member_leave = """
+if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0"""
+
+# lease acquire, the single-statement CAS (R-LSE-1/3):
+# - own live lease   -> extend (PEXPIRE), return the current epoch;
+#   a missing epoch key self-heals to 1;
+# - no lease (never
+#   held, or native expiry already collected it) -> bump the durable
+#   epoch lineage and take the lease;
+# - foreign live lease -> -1, no grant, TTL untouched.
+# KEYS[1] = lease:<hex>, KEYS[2] = epoch:<hex>,
+# ARGV[1] = <node_id>\n<boot_id>, ARGV[2] = ttl ms.
+# Same-holder re-acquire after expiry bumps too: epochs stay monotonic,
+# which is all fencing needs (Cassandra precedent, DESIGN § 19).
+lease_acquire = """
+local holder = false
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  holder = redis.call('GET', KEYS[1])
+end
+if holder == ARGV[1] then
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+  if redis.call('EXISTS', KEYS[2]) == 1 then
+    return tonumber(redis.call('GET', KEYS[2]))
+  end
+  redis.call('SET', KEYS[2], '1')
+  return 1
+end
+if holder == false then
+  local epoch = 1
+  if redis.call('EXISTS', KEYS[2]) == 1 then
+    epoch = tonumber(redis.call('GET', KEYS[2])) + 1
+  end
+  redis.call('SET', KEYS[2], tostring(epoch))
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  return epoch
+end
+return -1"""
+
+# lease renew: extend only over our own value — never the TTL of a
+# foreign or already-replaced holder (R-LSE-2; the returned set is what
+# is still held). GETEX keeps the expiry native.
+# KEYS[1] = lease:<hex>, ARGV[1] = <node_id>\n<boot_id>, ARGV[2] = ttl ms.
+lease_renew = """
+if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('GETEX', KEYS[1], 'PX', ARGV[2])
+  return 1
+end
+return 0"""
+
+# lease release: guarded DEL on the holder pair; the epoch key is never
+# touched, so the lineage stays monotonic across release/re-acquire
+# (release expires-and-keeps, same as the SQL backends).
+# KEYS[1] = lease:<hex>, ARGV[1] = <node_id>\n<boot_id>.
+lease_release = """
+if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0"""
+
+# Keyspace sweeps (the MGET/DEL sides read the fetched keys; a key that
+# expires between SCAN and the read answers nil and is skipped — that
+# IS store-side expiry, R-MEM-1/2).
+member_scan = """{member_prefix}*"""
+lease_scan = """{lease_prefix}*"""

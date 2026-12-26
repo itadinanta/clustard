@@ -6,8 +6,9 @@
 //! pair on the in-process loopback carrier, exactly one node. Every
 //! other backend runs the same node code against a shared coordination
 //! store over real loopback TCP: [`MemoryStore`] (feature `test-util`,
-//! one in-process table set), [`PostgresStore`] and [`CassandraStore`]
-//! (live database, fresh schema/keyspace per run, dropped at teardown).
+//! one in-process table set), [`PostgresStore`], [`CassandraStore`] and
+//! [`RedisStore`] (live database, fresh schema/keyspace/db per run,
+//! dropped or flushed at teardown).
 //! Each node reserves a loopback port and hands the same address to the
 //! store (stamped into the membership row — `heartbeat` carries no
 //! address) and the builder (the TCP peer listener it binds right
@@ -24,7 +25,8 @@ use std::{
 use clap::{Args, ValueEnum};
 use clustard::{
     CassandraConfig, CassandraStore, ClusterNode, ClusterSchema, Config, Factory, LeaseStore,
-    MembershipStore, MemoryStore, NodeIdentity, PostgresStore, StubStore, TargetId,
+    MembershipStore, MemoryStore, NodeIdentity, PostgresStore, RedisConfig, RedisStore, StubStore,
+    TargetId,
 };
 
 /// The address the single stub node stamps into its membership row;
@@ -32,9 +34,18 @@ use clustard::{
 const LOOPBACK_ADDR: &str = "loopback";
 
 /// Dev-instance ports: the rnkr-rs compose mapping for Postgres, the
-/// workspace-local Cassandra for the CQL port.
+/// workspace-local Cassandra for the CQL port, the local Valkey/Redis
+/// container for the Redis port.
 const DEFAULT_POSTGRES_PORT: u16 = 15432;
 const DEFAULT_CASSANDRA_PORT: u16 = 9042;
+const DEFAULT_REDIS_PORT: u16 = 6379;
+
+/// The db the `redis` benchmark run occupies (flushed before the run and
+/// at teardown). The db *is* the namespace (DESIGN § 20); 15 exists on
+/// any server at the stock `--databases 16` and is disjoint from the
+/// test-suite blocks of `tests/common::redis` (store 1–16, fabric 17–32,
+/// which additionally require `--databases 32`).
+const BENCHMARK_DB: u8 = 15;
 
 /// Coordination backend for a benchmark run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -49,6 +60,8 @@ pub(super) enum Backend {
     Postgresql,
     /// live Cassandra, nodes over loopback TCP
     Cassandra,
+    /// live Redis/Valkey, nodes over loopback TCP
+    Redis,
 }
 
 impl std::fmt::Display for Backend {
@@ -58,6 +71,7 @@ impl std::fmt::Display for Backend {
             Self::Memory => "memory",
             Self::Postgresql => "postgresql",
             Self::Cassandra => "cassandra",
+            Self::Redis => "redis",
         })
     }
 }
@@ -65,12 +79,12 @@ impl std::fmt::Display for Backend {
 /// Options shared by every subcommand (`#[command(flatten)]`): backend
 /// selection, node count and the live-backend connection settings. The
 /// `--db-*` flags are used by the `postgresql` backend only; the
-/// `cassandra` backend takes the host/port from the dev defaults and
-/// creates a fresh keyspace per run.
+/// `cassandra` and `redis` backends take the host/port from the dev
+/// defaults and occupy a fresh keyspace / flushed db per run.
 #[derive(Args, Debug)]
 pub(super) struct ClusterOpts {
     /// coordination backend: stub (single node, loopback carrier),
-    /// memory (shared in-process tables), postgresql, cassandra
+    /// memory (shared in-process tables), postgresql, cassandra, redis
     #[arg(long, value_enum, default_value_t)]
     pub(super) backend: Backend,
 
@@ -79,12 +93,13 @@ pub(super) struct ClusterOpts {
     #[arg(long, value_name = "N")]
     pub(super) nodes: Option<usize>,
 
-    /// database host for the postgresql/cassandra backends
+    /// database host for the postgresql/cassandra/redis backends
     #[arg(long, value_name = "HOST", default_value = "127.0.0.1")]
     pub(super) db_host: String,
 
-    /// database port for the postgresql/cassandra backends (default:
-    /// 15432 postgresql, 9042 cassandra — the dev instances)
+    /// database port for the postgresql/cassandra/redis backends
+    /// (default: 15432 postgresql, 9042 cassandra, 6379 redis — the
+    /// dev instances)
     #[arg(long, value_name = "PORT")]
     pub(super) db_port: Option<u16>,
 
@@ -114,8 +129,8 @@ pub(super) fn plan(opts: &ClusterOpts) -> Result<usize, String> {
     }
     if opts.backend == Backend::Stub && want != 1 {
         return Err(
-            "the stub backend supports exactly one node; pick memory, postgresql or \
-             cassandra to run a multi-node cluster"
+            "the stub backend supports exactly one node; pick memory, postgresql, cassandra \
+             or redis to run a multi-node cluster"
                 .into(),
         );
     }
@@ -129,9 +144,9 @@ pub(super) struct Cluster {
     teardown: Teardown,
 }
 
-/// The per-run schema/keyspace cleanup (the stores own their pools and
-/// expose no DDL surface, so teardown uses raw driver connections like
-/// `tests/common`).
+/// The per-run schema/keyspace/db cleanup (the stores own their pools or
+/// connections and expose no DDL surface, so teardown uses raw driver
+/// connections like `tests/common`).
 enum Teardown {
     None,
     Postgres {
@@ -141,6 +156,9 @@ enum Teardown {
     Cassandra {
         contact_point: String,
         keyspace: String,
+    },
+    Redis {
+        url: String,
     },
 }
 
@@ -190,8 +208,23 @@ impl Teardown {
                     ),
                 }
             }
+            Teardown::Redis { url } => {
+                if let Err(err) = flush_redis_db(&url).await {
+                    tracing::warn!(%err, %url, "failed to flush the run's db");
+                }
+            }
         }
     }
+}
+
+/// FLUSHDB on the db the url selects (start-of-run clean keyspace and
+/// teardown alike); a raw driver connection, the store exposes no
+/// keyspace-management surface.
+async fn flush_redis_db(url: &str) -> Result<(), redis::RedisError> {
+    let client = redis::Client::open(url)?;
+    let mut con = client.get_connection_manager().await?;
+    let _: () = redis::cmd("FLUSHDB").query_async(&mut con).await?;
+    Ok(())
 }
 
 impl Cluster {
@@ -311,6 +344,40 @@ impl Cluster {
                             .map_err(|err| {
                                 format!("{}: connect: {err}", node_name(name_base, index + 1))
                             })?,
+                        );
+                        nodes.push(
+                            start_node(
+                                &node_name(name_base, index + 1),
+                                store,
+                                Some(addr),
+                                factory,
+                                config,
+                            )
+                            .await?,
+                        );
+                    }
+                }
+                Backend::Redis => {
+                    let url = format!(
+                        "redis://{}:{}/{}",
+                        opts.db_host,
+                        opts.db_port.unwrap_or(DEFAULT_REDIS_PORT),
+                        BENCHMARK_DB
+                    );
+                    // The run owns the db: clean it up front (the store
+                    // itself never flushes), flush again at teardown.
+                    flush_redis_db(&url)
+                        .await
+                        .map_err(|err| format!("redis db flush before start: {err}"))?;
+                    teardown = Teardown::Redis { url: url.clone() };
+                    for (index, factory) in factories.into_iter().enumerate() {
+                        let addr = reserve_addr().await;
+                        let store = Arc::new(
+                            RedisStore::connect_with(&RedisConfig { url: url.clone() }, &addr)
+                                .await
+                                .map_err(|err| {
+                                    format!("{}: connect: {err}", node_name(name_base, index + 1))
+                                })?,
                         );
                         nodes.push(
                             start_node(

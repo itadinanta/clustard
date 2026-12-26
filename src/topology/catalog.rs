@@ -70,6 +70,10 @@ fn has_identifier_brace(sql: &str) -> bool {
 /// (`[a-z][a-z0-9_]{0,47}`) — the catalog interpolates it unquoted, so
 /// only a known-safe shape may reach the server (ported from rnkr-rs;
 /// the same rule serves PostgreSQL schemas and Cassandra keyspaces).
+/// Redis interpolates only crate-owned prefix constants (never user
+/// input), so nothing needs validating there and the helpers are only
+/// compiled for the SQL-family backends.
+#[cfg(any(feature = "postgres", feature = "cassandra"))]
 pub(super) fn validate_lowercase(kind: &str, value: &str) -> Result<()> {
     let valid = !value.is_empty()
         && value.len() <= 48
@@ -87,6 +91,7 @@ pub(super) fn validate_lowercase(kind: &str, value: &str) -> Result<()> {
 /// Rejects anything that is not a non-empty lowercase identifier fragment
 /// (`[a-z0-9_]+`), same rule as [`validate_lowercase`] minus the
 /// leading-letter requirement.
+#[cfg(any(feature = "postgres", feature = "cassandra"))]
 pub(super) fn validate_prefix(prefix: &str) -> Result<()> {
     let valid = !prefix.is_empty()
         && prefix
@@ -99,6 +104,7 @@ pub(super) fn validate_prefix(prefix: &str) -> Result<()> {
     }
 }
 
+#[cfg(any(feature = "postgres", feature = "cassandra"))]
 fn invalid_identifier(kind: &str, value: &str) -> Error {
     Error::Store(format!(
         "query/queries.toml: invalid {kind} identifier `{value}`"
@@ -134,6 +140,7 @@ mod tests {
         assert!(replicated.contains("{'class': 'SimpleStrategy'}"));
     }
 
+    #[cfg(any(feature = "postgres", feature = "cassandra"))]
     #[test]
     fn identifier_rules_match_the_catalog_contract() {
         assert!(validate_lowercase("schema", "clustard").is_ok());
