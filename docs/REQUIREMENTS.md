@@ -38,7 +38,7 @@ between target ids, ephemeral target allocation, target activation
 (create-or-drop), per-target serialized dispatch, single-node degenerate
 mode, Postgres, Cassandra and Redis coordination stores, in-memory test
 store, and the opt-in replicated gossip backend (DESIGN § 21, feature
-`gossip`, **[proposed]** — clustard ADR-0001).
+`replicated`, **[verified 2026-12-26]** — clustard ADR-0001).
 
 Not goals in v1 (each gets re-evaluation, § 15):
 
@@ -57,7 +57,8 @@ Not goals in v1 (each gets re-evaluation, § 15):
   must not preclude (R-TRN-7, Q5).
 - No gossip membership **by default** — the DB-table model is inherited
   (parent ADR-0001 D1) and stays the default, strict path. A gossip
-  (SWIM/foca) **opt-in replicated backend** is designed in DESIGN § 21
+  (SWIM/foca) **opt-in replicated backend** (feature `replicated`) is
+  designed and implemented per DESIGN § 21
   and governed by clustard ADR-0001; R-MEM-7..10 and R-SED-1..5 apply
   only under it.
 - No lightweight non-member clients (a client that talks to the cluster
@@ -123,7 +124,8 @@ Not goals in v1 (each gets re-evaluation, § 15):
   connections: dial members as needed (lazily), drop connections to
   departed members.
 
-Replicated backend only (DESIGN § 21, feature `gossip`, **[proposed]**;
+Replicated backend only (DESIGN § 21, feature `replicated`,
+**[verified 2026-12-26]**;
 these are deliberate deviations from R-MEM-1/2/5, not restatements):
 
 - **R-MEM-7 [new]** Liveness comes from a **SWIM failure detector**
@@ -268,7 +270,8 @@ narrowing the first draft):
   (single-owner semantics, write-halt on loss). The policy is per handler,
   default view-only.
 
-Replicated backend only (DESIGN § 21, **[proposed]**; deviations from
+Replicated backend only (DESIGN § 21, **[verified 2026-12-26]**;
+deviations from
 R-LSE-1/5, accepted with the backend):
 
 - **R-LSE-7 [new]** Grant is **placement-gated, not CAS**: only the node
@@ -367,13 +370,15 @@ R-LSE-1/5, accepted with the backend):
   stays the authoritative peer identification: a client certificate that
   names the node may later be cross-checked against the membership row,
   never substituted for the handshake.
-- **R-TRN-8 [new, replicated backend — DESIGN § 21.4, [proposed]]** The
+- **R-TRN-8 [new, replicated backend — DESIGN § 21.4, [verified]]** The
   gossip plane is a **second TCP listener** (`gossip_addr`) speaking the
   same frame grammar, `Hello` handshake and caps: ordinary frames to
   **reserved system targets** (`b"\x00clustard:swim"`,
-  `b"\x00clustard:state"`), which the router dispatches to the gossip
-  service **before** the ownership check and activation — gossip reaches
-  arbitrary members by design. The `b"\x00clustard:"` target-id prefix is
+  `b"\x00clustard:state"`), served by the gossip service's own accept
+  loop — gossip reaches arbitrary members by design, so these ids never
+  enter the ownership check or activation path; the **fabric** router
+  rejects the reserved prefix (`Nack(Unsupported)`). The
+  `b"\x00clustard:"` target-id prefix is
   reserved from applications. Separate listener ⇒ separate
   firewall/NetworkPolicy surface and no head-of-line blocking against
   application payloads; the owner's transport preference (reuse
@@ -428,21 +433,23 @@ R-LSE-1/5, accepted with the backend):
 | max payload size | 1 MiB |
 | max frame size | 4 MiB |
 
-Replicated backend additions (DESIGN § 21.6, **[proposed]**; validation:
-suspicion timeout ≥ 2 × protocol interval, `gossip_addr` ≠ the fabric
-advertise address):
+Replicated backend additions (DESIGN § 21.6, **[verified 2026-12-26]**;
+validation: suspicion timeout ≥ 2 × `swim_interval`, `gossip_addr` ≠ the
+fabric advertise address):
 
 | Tunable | Default |
 |---|---|
 | gossip addr | required with `ReplicatedStore` (`:0` resolves like the fabric listener) |
-| swim protocol interval | 1 s |
-| swim indirect probes | 3 |
-| swim suspicion timeout | 4 s |
-| state anti-entropy interval | 1 s |
-| lease re-broadcast interval | = lease renew interval |
-| seeds | list of `host:port` gossip addresses; empty/self-only at startup ⇒ Stub backend (R-SED-3) |
-| seed retry backoff | initial 1 s, cap 30 s; retried forever while joining / re-joining |
-| gossip connect timeout | = connect timeout |
+| `swim_interval` | 1 s |
+| `swim_indirect_probes` | 3 |
+| `swim_suspicion_timeout` | 4 s (= membership TTL) |
+| `anti_entropy_interval` | 1 s |
+| seeds | list of `host:port` gossip addresses; empty/self-only at startup ⇒ single-node (R-SED-3) |
+| seed retry backoff | initial 500 ms, cap 30 s; retried forever while joining / re-joining |
+
+No `lease re-broadcast` tunable (local writes broadcast immediately;
+periodic spread is the anti-entropy round) and no gossip connect timeout
+(refusals surface immediately; the backoff covers retries).
 
 ## 13. Quality gates — R-TST
 
@@ -476,13 +483,16 @@ advertise address):
 - **R-TST-6 [inherited]** `cargo test --workspace`, `cargo clippy
   --workspace --all-targets`, `cargo fmt --check`, rustdoc with
   `-D warnings`.
-- **R-TST-7 [new, replicated backend — DESIGN § 21.8, [proposed]]**
+- **R-TST-7 [new, replicated backend — DESIGN § 21.8, [verified]]**
   **Always-running** suites (no external service exists to gate on):
   store-level convergence on the paused tokio clock (join, crash →
   dead after the SWIM window, graceful leave, lease round-trips, epoch
-  floors, late-joiner digest catch-up, partition-with-heal LWW merge),
+  floors, gossip-retransmission anti-revival, late-joiner digest
+  catch-up),
   plus the standard three-node fabric scenarios re-pointed at
-  `ReplicatedStore` as the drop-in proof. The DNS seed path is an
+  `ReplicatedStore` as the drop-in proof. Partition-with-heal LWW merge
+  shipped as the crash/leave reroute cases (DESIGN § 21.8). The DNS
+  seed path is an
   injectable resolver seam; live DNS is not a test subject.
 
 ## 14. Compatibility — R-CMP
@@ -538,11 +548,15 @@ advertise address):
   list, retry-forever join, self-removal, pre-discovery-only stub
   fallback) and the headless-Service compatibility question **investigated
   and confirmed** (R-SED-5) — so the `kube`-API seed source is dropped.
-  Owner calls still open: **(b)** ship feature `gossip` **default-on**
-  (consistency with the store backends) or default-off while
+  Owner calls still open — the 2026-12-26 implementation shipped with
+  the defaults below, each trivially flippable:
+  **(b)** ship feature `replicated` **default-on** (implemented
+  default-on, consistency with the store backends) or default-off while
   experimental? **(c)** liveness projection `Alive ∪ Suspect` (design
-  default, flap-averse) or `Alive`-only (faster exclusion)? **(d)** is
+  default, flap-averse; implemented this way) or `Alive`-only (faster
+  exclusion)? **(d)** is
   the **UDP** gossip carrier worth keeping on the roadmap (the `Runtime`
   seam allows it; the TCP design is unaffected either way)? **(e)**
   confirm the § 21.1 posture that `Ownership::Exclusive` is *advisory*
-  under partition with this backend (strict fencing ⇒ store backend)?
+  under partition with this backend (implemented as such: the grant is
+  placement-gated, no fencing) (strict fencing ⇒ store backend)?

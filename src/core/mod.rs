@@ -6,6 +6,8 @@ mod error;
 mod identity;
 mod target;
 
+#[cfg(feature = "replicated")]
+pub use config::ReplicatedConfig;
 pub use config::{Config, HandshakePolicy, Ownership};
 pub use error::{Error, Result};
 pub use identity::NodeIdentity;

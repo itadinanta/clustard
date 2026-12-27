@@ -220,9 +220,18 @@ impl Router {
         }
     }
 
-    /// Refusal for an inbound routed message: shutdown first (stop
-    /// accepting, § 11), then the ownership check (§ 7).
+    /// Refusal for an inbound routed message: reserved `:swim`/`:state`
+    /// ids are gossip-plane traffic and never served on the fabric
+    /// port (§ 21.4); shutdown first (stop accepting, § 11), then the
+    /// ownership check (§ 7).
     async fn accept_refusal(&self, target: &TargetId) -> std::result::Result<(), Refusal> {
+        #[cfg(feature = "replicated")]
+        if target
+            .as_bytes()
+            .starts_with(crate::serialization::replicated::RESERVED_PREFIX)
+        {
+            return Err((NackReason::NotAccepted, None));
+        }
         if self.is_stopping() {
             return Err((NackReason::NotAccepted, None));
         }

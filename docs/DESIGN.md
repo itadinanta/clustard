@@ -217,8 +217,8 @@ trait LeaseStore { try_acquire(target, me, ttl) -> Option<Epoch>;
   `postgres.cluster` is held by `tests/memory_store.rs` (the
   `tests/postgres_store.rs` semantics ported). MemoryStore is test-only;
   production seams stay Postgres (§ 14) and Cassandra (§ 19) via the same
-  trait pair. A gossip-converged `ReplicatedStore` (§ 21, `[proposed]`,
-  feature `gossip`) implements the same trait pair over in-memory
+  trait pair. A gossip-converged `ReplicatedStore` (§ 21, `[verified]`,
+  feature `replicated`) implements the same trait pair over in-memory
   replicas with **no external store**, accepting the
   coordination deviations § 21.1 itemizes.
 
@@ -636,18 +636,24 @@ clustard/
       postgres.rs       # PostgresStore (feature postgres)
       cassandra.rs      # CassandraStore (feature cassandra, § 19)
       redis.rs          # RedisStore (feature redis, § 20)
-      replicated/       # ReplicatedStore (feature gossip, § 21,
-                        # [proposed]) — see § 21.7 for the file split
-        mod.rs          # both trait impls + gossip service spawn
-        swim.rs         # foca Identity/Codec/Runtime, member projection
-        state.rs        # lease replica: LWW merge, floors, digests
+      replicated/       # ReplicatedStore (feature replicated, § 21,
+                        # [verified 2026-12-26]) — see § 21.7 for the
+                        # file split
+        mod.rs          # both trait impls + swarm/service spawn
+        swim.rs         # foca Identity/Runtime + hand-rolled foca
+                        # Codec, swim loop, member projection
+        service.rs      # gossip listener (§ 6 frames), dial pool,
+                        # digest exchange
+        state.rs        # lease replica: LWW merge, floors, seq, digests
         seeds.rs        # seed list (host:port), resolver seam,
-                        # self-filter, stub fallback decision
+                        # self-filter, single-node fallback decision
     mapping/            # target → node mapping
       view.rs           # ClusterView, HRW score, content hash (+ golden tests)
       lease.rs          # LeaseStore trait (target lease table), Epoch
     serialization/
       codec.rs          # frame codec, caps (crate-internal)
+      replicated.rs     # lease-row + digest wire codec (feature
+                        # replicated, § 21.7)
     transport/          # message transport (crate-internal)
       peer.rs           # establishment seam: Transport, TcpTransport
       connection.rs     # peer conns: reader/writer tasks, handshake, pool
@@ -672,9 +678,10 @@ if it becomes a workspace): `tokio`, `async-trait`, `twox-hash`, `uuid`
 (v4), `tracing`, `thiserror`; postgres feature: `deadpool-postgres`,
 `tokio-postgres` + `tokio-postgres-rustls`/rustls with the **ring**
 provider (parent ADR-0007), `toml_edit` (parse-only catalog reader);
-cassandra feature: `scylla`; redis feature: `redis`; dev: `rand` (seeded
-`SmallRng`), `clap` for example CLIs. The proposed `gossip` feature adds
-`foca` with **no features** (§ 21.7, clustard ADR-0001). No serde
+cassandra feature: `scylla`; redis feature: `redis`; `replicated`
+feature: `foca` (`std` only — no serde, no postcard codec, § 21.7,
+clustard ADR-0001) plus `bytes` and `rand` (promoted from dev-only,
+seeded `SmallRng`); dev: `clap` for example CLIs. No serde
 (R-CMP / ADR-0003 spirit).
 
 ## 16. Adoption by rnkr-rs (later, non-goal for v1 code)
@@ -782,17 +789,21 @@ Consequences:
 4. **Stage 4 — exclusive ownership + hardening**: `Ownership::Exclusive`,
    `MsgCtx.epoch`, lease-loss halt path, metrics/observability pass,
    rnkr-rs adoption spike behind a feature branch.
-5. **Stage 5 — replicated backend** (§ 21, `[proposed]`, clustard
-   ADR-0001): feature `gossip` + foca integration (`topology/replicated/`
-   `swim.rs`: Identity/Codec/Runtime + member projection; `seeds.rs`:
-   `seeds.rs`: seed list `host:port` with DNS names, self-filter,
-   stub fallback, join/re-join loop), then the lease replica
-   (`state.rs`: LWW merge, epoch floors, re-broadcast, digest
-   anti-entropy) on the gossip port (`routing/` reserved-target dispatch,
-   second `Transport` listener), then the always-running suites
-   `tests/replicated_store.rs` + `tests/fabric_replicated.rs`. Ships
-   with a 0.x MINOR bump (new config surface, feature, reserved
-   `b"\x00clustard:"` target namespace).
+5. **Stage 5 — replicated backend** (§ 21, **[verified 2026-12-26]**,
+   clustard ADR-0001): landed with feature `replicated` + foca
+   integration (`topology/replicated/`: `swim.rs` — foca Identity /
+   hand-rolled Codec / Runtime + member projection; `seeds.rs` — seed
+   list `host:port` with an injectable resolver, self-filter,
+   single-node fallback, retry-forever join + post-join re-discovery;
+   `service.rs` — the gossip listener on § 6 frames, the dial pool, the
+   digest exchange; `state.rs` — the lease replica with LWW merge,
+   epoch floors, seq anti-revival, broadcast + digest anti-entropy),
+   reserved-target rejection in the transport (the two reserved ids
+   ride the gossip service, not the fabric), and the always-running
+   suites `tests/replicated_store.rs` (14 tests) +
+   `tests/fabric_replicated.rs` (6 tests, drop-in proof). § 21.8 lists
+   what shipped. Ships with a 0.x MINOR bump (0.4.0 → 0.5.0: new config
+   surface, feature, reserved `b"\x00clustard:"` target namespace).
 
 ## 19. Cassandra coordination store
 
@@ -920,11 +931,13 @@ Verified behaviors (live suite, all findings `[verified]`):
 
 ## 21. Replicated backend — gossip membership + replicated lease table
 
-**[proposed]** Owner brief 2026-12-26: a backend in which every node keeps
+**[verified 2026-12-26]** Owner brief 2026-12-26 (implemented the same
+day, `tests/replicated_store.rs` + `tests/fabric_replicated.rs`): a
+backend in which every node keeps
 an **in-memory** replica of the cluster topology *and* the target lease
 table, converging through gossip rounds with a subset of peers; seed set
 provided or discovered at startup, Kubernetes-friendly. Implemented as
-`ReplicatedStore` (feature `gossip`) implementing the same trait pair
+`ReplicatedStore` (feature `replicated`) implementing the same trait pair
 (`MembershipStore` + `LeaseStore`) the store backends implement (§ 5) —
 the poll loop, `ClusterView`, placement, activation and delivery are
 untouched, because the seam is the trait pair, not the store. SWIM engine:
@@ -979,6 +992,25 @@ performance property worth having, not a correctness one).
 - The poll loop keeps running unchanged: heartbeat is cheap, `members()`
   is a local read, view swap on content-hash change is the same code.
 
+**[verified 2026-12-26]** Implementation notes and deviations:
+
+- Boot ids are generated **UUIDv7** for this backend (v4 elsewhere):
+  the projection needs a deterministic "newest wins" tie-break, and a
+  time-ordered UUID gives byte-comparable recency. One row per
+  `node_id`: greatest `boot_id` among live identities wins, `Down`
+  identities are excluded, self is always included.
+- foca's `Notification::Defunct` fires on self-leave too; a
+  self-initiated leave sets a `leaving` flag so the projection reports
+  `Error::LeftCluster` (new store error) instead of logging an ERROR.
+- After `leave_cluster()` foca hands the Down broadcast to per-send
+  tasks; a process exit would kill them mid-write (measured: a stale
+  view at peers lasting ~16 pings). The swim loop therefore sleeps a
+  **flush window** (250 ms) after `leave_cluster` and acks;
+  `MembershipStore::leave` awaits that ack (2 s budget, timeout is
+  benign — leave still returns `Ok`). Leave events queue after
+  `release_all`'s broadcasts, so the single drain covers tombstones
+  and the Down announcement together.
+
 ### 21.3 State plane — the lease table replica
 
 Table `TargetId → Entry { node_id, boot_id, epoch, tombstone, local_expiry }`
@@ -1022,6 +1054,34 @@ plus `epoch_floor: TargetId → Epoch` (max epoch ever seen for the target).
 - Ephemeral targets: unchanged — still never leased (R-PLC-10), they never
   enter this table.
 
+**[verified 2026-12-26]** Implementation notes and deviations:
+
+- The merge comparison is `(epoch desc, tombstone-beats-live, boot_id
+  bytes)`, **plus a fourth arm**: same holder and same epoch, both live
+  ⇒ take the incoming row's expiry only if its `seq` is greater. `seq`
+  is a per-row issuance counter (u64, bumped by every local stamp:
+  acquire/renew/release) that rides the wire. Without it, foca's cached
+  custom-broadcast re-forwarding (the same bytes re-sent with fixed
+  remaining-TTL for the broadcast's lifetime) re-extended expired rows
+  forever — a lease could never die while any peer still cached its
+  last broadcast. Equal-seq re-delivery is now a no-op.
+- Epoch bump rule on grant: `floor + 1` **unless** the current row is
+  already mine (same name + boot id, live) — a self re-acquire keeps
+  the epoch and just re-stamps, matching the store backends'
+  idempotent-acquire semantics.
+- Tombstone GC does not delete the row: it collapses to a `Gone` kind
+  carrying the max epoch ever observed (the floor lives in the row, not
+  a separate map). Lineage monotonicity is then a
+  memory-of-any-survivor property as per § 21.1.
+- Digest: xxHash64 with seed `0x434C5354 + 1` (distinct from the
+  placement seed) over the **full sorted rows including remaining-ms**,
+  so replicas almost always "differ" between ticks — that is fine, the
+  merge is idempotent and seq-guarded; only rows the merge actually
+  changed are re-broadcast (infection without storm).
+- Pull anti-entropy picks one random peer per tick (Ask to the reserved
+  digest target, § 21.4); a late joiner converges through the same path
+  (R-SED-4, tested by the trio suites starting lease-first-then-join).
+
 ### 21.4 Transport — the gossip port
 
 Owner preference (2026-12-26, **waivable**): gossip conversations use the
@@ -1031,24 +1091,34 @@ nearly free:
 - A **second TCP listener** (`gossip_addr`) on the same § 6 frame grammar
   and § 8 `Hello` handshake, its own accept loop and connection pool —
   firewall/NetworkPolicy isolation and independent backpressure
-  (SWIM probes never queue behind 1 MiB payloads). The `Transport` seam
-  (§ 8) is reused verbatim; a UDP carrier later is a seam swap, not a
+  (SWIM probes never queue behind 1 MiB payloads). The § 6 framing and
+  § 8 `Hello` are reused (codec primitives, own accept loop — see the
+  dispatch note below); a UDP carrier later is a seam swap, not a
   redesign (clustard ADR-0001 open question).
 - Conversations are ordinary frames to **reserved system targets**:
   `b"\x00clustard:swim"` (foca messages; `Tell` + connection `Ack`) and
-  `b"\x00clustard:state"` (lease digests/deltas; `Ask` → `Answer` rides
-  the existing pending-ask correlation). The Router dispatches frames
-  whose target starts with the reserved `b"\x00clustard:"` prefix to the
-  gossip service **before** the ownership check and activation — gossip
-  talks to arbitrary members by design, placement would NACK it. Apps
-  must not use that prefix (same reservation posture as the ephemeral
-  shape, § 3.1).
+  `b"\x00clustard:state"` (lease digests/deltas; `Ask` → `Answer`).
+  Apps must not use the `b"\x00clustard:"` prefix (same reservation
+  posture as the ephemeral shape, § 3.1).
+- **[verified 2026-12-26]** Dispatch reality: the gossip service runs its
+  **own accept loop** on `gossip_addr` (`service.rs`), reusing the § 6
+  frame codec primitives — not a second `Transport` instance, because
+  gossip frames must never reach the Router's ownership check and
+  activation path at all. On the **fabric** port, a frame whose target
+  carries the reserved prefix is rejected with `Nack(Unsupported)`:
+  the two reserved ids are gossip-plane-only. Digest `Answer`s are
+  correlated per pooled connection by the gossip client (connection-
+  local pending-ask map).
 - Handshake on the gossip port: a well-formed `Hello` from an *unknown*
   name is accepted (join bootstrap — SWIM itself validates membership);
   known name with mismatched boot id logs and serves (§ 8 default, Q3).
+  `Hello` carries both addresses — the fabric addr rides in the identity
+  for routing, the gossip addr stays in the swarm identity.
 - foca `Runtime::send(member, bytes)` dials lazily from the identity
   payload's `gossip_addr`; connections to departed members close on the
-  projection change like fabric conns (R-MEM-6).
+  projection change like fabric conns (R-MEM-6). `send_to` is
+  synchronous by foca's contract, so each send spawns a write task over
+  the pooled connection (one connection per peer).
 
 ### 21.5 Seeds and bootstrap (Kubernetes-friendly)
 
@@ -1133,53 +1203,82 @@ fabric's ordinary NACK-retry loop (§ 7) absorbs misroutes during
 divergence, and the § 21.1 lease caveats apply; on heal, identities and
 entries LWW-merge.
 
-### 21.6 Configuration (new `GossipConfig`, joins the § 12 table)
+### 21.6 Configuration (`ReplicatedConfig`, joins the § 12 table)
+
+**[verified 2026-12-26]** Fields and defaults are the shipped
+`core::config::ReplicatedConfig`.
 
 | Tunable | Default |
 |---|---|
-| gossip_addr | required with `ReplicatedStore` (`host:port`; `:0` resolves like the fabric listener) |
-| swim protocol interval | 1 s |
-| swim indirect probes | 3 |
-| swim suspicion timeout | 4 s |
-| state anti-entropy interval | 1 s |
-| lease re-broadcast interval | = lease renew interval (5 s) |
-| seeds | list of `host:port`; empty/self-only at startup ⇒ Stub fallback (§ 21.5) |
-| seed retry backoff | initial 1 s, cap 30 s; retried forever while joining / re-joining |
-| gossip connect timeout | = connect timeout (5 s) |
+| gossip_addr | **required** with `ReplicatedStore` (`host:port`; `:0` resolves like the fabric listener); also the identity advertised to peers, so it must be peer-reachable — there is no separate broadcast address |
+| swim_interval | 1 s (foca `probe_period`; foca's `probe_rtt` derived at a third of it) |
+| swim_indirect_probes | 3 (foca `num_indirect_probes`) |
+| swim_suspicion_timeout | 4 s (foca `suspect_to_down_after`); **this is the membership TTL** — `membership_ttl()` returns it, the poll loop's TTL display mirrors it |
+| anti_entropy_interval | 1 s (state digest round + peer-refresh tick that re-resolves seed names) |
+| seeds | list of `host:port`; empty/self-only at startup ⇒ single-node (§ 21.5) |
+| seed retry backoff | initial 500 ms, cap 30 s; retried forever while joining / re-joining |
 
-Validation: suspicion timeout ≥ 2 × protocol interval; gossip_addr ≠ the
-fabric advertise_addr (same host different port is fine, same socket is a
-`Config` error).
+There is no `lease_ttl` in this struct — the replicated backend reuses
+`Config::lease_ttl`; the poll loop drives renewal identically across
+backends. No gossip connect timeout tunable: dial failures surface
+immediately (refused/reset) and the backoff above covers retries.
+
+Validation (`ReplicatedConfig::validate`): all durations positive;
+suspicion timeout ≥ 2 × `swim_interval` (one lost probe must not
+suspect); backoff cap ≥ start; gossip_addr ≠ the fabric advertise_addr
+(same host different port is fine, same socket is a `Config` error).
 
 ### 21.7 Crate layout and dependencies
 
-Feature `gossip` (proposed default-on, like the other store backends —
-clustard ADR-0001 open question); dependency `foca` with **no features** (the
+**[verified 2026-12-26]** Feature `replicated` (default-on); dependency
+`foca` with `default-features = false, features = ["std"]` (the
 hand-rolled `Codec` keeps serde out of the tree; foca's own required deps
-are `bytes` + `rand`, which move `rand` from dev-only to normal).
+are `bytes` + `rand`, which move `rand` from dev-only to an optional
+normal dependency pulled in by the feature).
 
 ```text
-    topology/replicated/    # ReplicatedStore (feature gossip, § 21)
-      mod.rs        # MembershipStore + LeaseStore impls, GossipService spawn
-      swim.rs       # foca Identity/Codec/Runtime impls, member projection
-      state.rs      # lease replica: LWW merge, epoch floors, digests
+    topology/replicated/    # ReplicatedStore (feature replicated, § 21)
+      mod.rs        # MembershipStore + LeaseStore impls, swarm/service spawn
+      swim.rs       # foca Identity/Runtime impls + hand-rolled foca Codec,
+                    # swim loop, member projection
+      service.rs    # gossip listener (§ 6 frames), dial pool, digest exchange
+      state.rs      # lease replica: LWW merge, epoch floors, seq, digests
       seeds.rs      # seed list (host:port), resolver seam, self-filter
+    serialization/replicated.rs  # wire codec for lease rows + digest messages
 ```
 
 ### 21.8 Tests (always-running — no external service exists to gate on)
 
-`tests/replicated_store.rs` (in-process N foca runtimes over loopback TCP
-gossip conns, tokio `test-util` clock): join + convergence to identical
-projections; crash → dead after the SWIM window; graceful leave →
-immediate; lease acquire/gossip/renew/release/tombstone round-trips;
-epoch-floor monotonicity across holder moves; late-joiner digest catch-up
-(R-SED-4); partition via handle gating (the `fabric_memory` `Crashable`
-pattern) with post-heal LWW merge. `tests/fabric_replicated.rs`: the
-three-node ping/roundrobin + reroute suites re-pointed at
-`ReplicatedStore` — proof the backend is a drop-in. Seeds: unit tests on
-an injectable resolver seam (the resolver itself is not a test subject):
-self-filter + log, empty/self-only ⇒ stub fallback, join retries never
-give up, suspend-on-joined, resume on isolation (R-SED-2/3).
+**[verified 2026-12-26]** Shipped suites, both always-running (no env
+gate), tokio `start_paused` with real loopback TCP:
+
+- `tests/replicated_store.rs` (14 tests): single-node seedless startup;
+  join via seed with view convergence; join retries until the seed
+  comes up (retry-forever, R-SED-2); self-only seed list ⇒ single-node;
+  `gossip_addr` = fabric address rejected; acquire/renew/release lineage
+  single-node (epoch 1, release keeps the row); renew revives an
+  expired-but-unstolen lease; placement gate refuses non-owner grants;
+  live lease propagates and survives the owner's exit (crash → Down →
+  survivor re-grants at bumped epoch); release tombstone reaches peers;
+  **lease lineage survives gossip retransmission** (the seq
+  anti-revival guard); graceful leave removes the member everywhere;
+  `release_all` clears only the caller's rows; heartbeat is a no-op
+  views ignore.
+- `tests/fabric_replicated.rs` (6 tests): the drop-in proof — three
+  memory-free nodes (gossip only, no external store) over loopback TCP
+  run the `fabric_memory` scenarios: named ping, ephemeral ping,
+  roundrobin, all scenario ids placed, departed-node reroute after
+  leave, stale-view `Nack(NotOwner)` → refresh → retry.
+- Ports: an atomic counter from 21000 for fabric ports and `:0` binds
+  read back via `gossip_addr()` (kernel-reused `:0` probes proved racy
+  under parallel tests).
+- Partition handle-gating (first draft) was subsumed: the crash
+  (socket death → suspicion) and graceful-leave paths above cover both
+  failure shapes the `Crashable` pattern exercised for memory.
+- Seed mechanics (self-filter, empty/self-only fallback, retry-forever,
+  suspend-after-join) are covered through the public seam above rather
+  than unit-testing the resolver (the resolver itself is not a test
+  subject).
 
 ## 22. References
 

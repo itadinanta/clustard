@@ -84,3 +84,8 @@ pub use topology::{ClusterSchema, PostgresStore};
 
 #[cfg(feature = "redis")]
 pub use topology::{RedisConfig, RedisStore};
+
+#[cfg(feature = "replicated")]
+pub use core::ReplicatedConfig;
+#[cfg(feature = "replicated")]
+pub use topology::{ReplicatedStore, SeedResolver, SystemSeedResolver};

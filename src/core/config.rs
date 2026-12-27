@@ -19,6 +19,12 @@ pub enum Ownership {
     ///
     /// Ephemeral targets are **excluded** from the lease path (R-PLC-10):
     /// they are never written to the lease table.
+    ///
+    /// On the `replicated` backend (`ReplicatedStore`, feature
+    /// `replicated`) this policy is **advisory**, not fencing: the
+    /// grant is placement-gated and epochs are LWW-merged, so a
+    /// concurrent grant cannot be detected, let alone fenced
+    /// (DESIGN § 21.4, Q9).
     Exclusive,
 }
 
@@ -214,5 +220,109 @@ impl Config {
             )));
         }
         Ok(())
+    }
+}
+
+/// Tunables of the [`ReplicatedStore`](crate::ReplicatedStore) backend
+/// (DESIGN § 21.7, R-MEM-10). Only read when that backend is in use;
+/// like every clustard tunable it is **uniform across the cluster**
+/// (R-CFG-1).
+///
+/// All expiry semantics run on the **tokio (monotonic) clock** — the
+/// replicated backend has no store server, so "store clock" degenerates
+/// to each node's own clock reconciled by gossip (DESIGN § 21.1).
+#[cfg(feature = "replicated")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicatedConfig {
+    /// Explicit gossip peers (`host:port`), applied at startup only
+    /// (R-SED-1). The port is the peer's **gossip** port (its own
+    /// `gossip_addr`), not the fabric port. DNS names are resolved at
+    /// startup. Entries equal to this node's own `gossip_addr` are
+    /// dropped; an empty (or self-only) list starts single-node and the
+    /// node is discoverable by others.
+    pub seeds: Vec<String>,
+    /// Bind address of the **second listener** carrying the gossip
+    /// plane (§ 21.5): the SWIM envelopes and the lease digest exchange
+    /// ride § 6 frames over this port, never the fabric port. Must
+    /// differ from the fabric advertise address.
+    pub gossip_addr: std::net::SocketAddr,
+    /// Backoff start for the seed connection/join loop before the node
+    /// has joined (§ 21.5: retry forever, exponential, capped).
+    pub seed_backoff: Duration,
+    /// Cap of the seed backoff and of the post-join peer-refresh
+    /// reconnection backoff (headless-Service re-discovery, § 21.5).
+    pub seed_backoff_max: Duration,
+    /// SWIM probe interval (foca `probe_period`): membership TTL,
+    /// suspicion timing and the poll loop's view tick all derive from
+    /// it (R-MEM-7).
+    pub swim_interval: Duration,
+    /// Indirect probes per failed direct probe (foca
+    /// `num_indirect_probes`).
+    pub swim_indirect_probes: usize,
+    /// Unreachable member suspected → Down after this (foca
+    /// `suspect_to_down_after`, R-MEM-8).
+    pub swim_suspicion_timeout: Duration,
+    /// Interval of the lease-set digest pull against a random peer
+    /// (anti-entropy; R-LSE-8).
+    pub anti_entropy_interval: Duration,
+}
+
+#[cfg(feature = "replicated")]
+impl Default for ReplicatedConfig {
+    fn default() -> Self {
+        Self {
+            seeds: Vec::new(),
+            // Loopback default matching the fabric default port; the
+            // fabric default (`7946` in the example) must differ.
+            gossip_addr: ([127, 0, 0, 1], 7946).into(),
+            seed_backoff: Duration::from_millis(500),
+            seed_backoff_max: Duration::from_secs(30),
+            swim_interval: Duration::from_secs(1),
+            swim_indirect_probes: 3,
+            swim_suspicion_timeout: Duration::from_secs(4),
+            anti_entropy_interval: Duration::from_secs(1),
+        }
+    }
+}
+
+#[cfg(feature = "replicated")]
+impl ReplicatedConfig {
+    /// Validate at construction: the same positive-duration discipline
+    /// as [`Config::validate`], plus the mechanism-specific invariants
+    /// — the suspicion window must span at least two probe intervals
+    /// (one lost probe must not suspect), and the seed backoff cap must
+    /// not precede its start.
+    pub fn validate(&self) -> crate::core::Result<()> {
+        for (name, d) in [
+            ("swim_interval", self.swim_interval),
+            ("swim_suspicion_timeout", self.swim_suspicion_timeout),
+            ("anti_entropy_interval", self.anti_entropy_interval),
+            ("seed_backoff", self.seed_backoff),
+            ("seed_backoff_max", self.seed_backoff_max),
+        ] {
+            if d.is_zero() {
+                return Err(crate::core::Error::Config(format!("{name} must be > 0")));
+            }
+        }
+        if self.swim_suspicion_timeout < self.swim_interval * 2 {
+            return Err(crate::core::Error::Config(format!(
+                "swim_suspicion_timeout ({:?}) must be ≥ 2 × swim_interval ({:?})",
+                self.swim_suspicion_timeout, self.swim_interval
+            )));
+        }
+        if self.seed_backoff > self.seed_backoff_max {
+            return Err(crate::core::Error::Config(format!(
+                "seed_backoff ({:?}) must be ≤ seed_backoff_max ({:?})",
+                self.seed_backoff, self.seed_backoff_max
+            )));
+        }
+        Ok(())
+    }
+
+    /// The membership TTL the poll loop and `ClusterView` see: SWIM
+    /// declares a member Down one suspicion window after it stops
+    /// answering, so the row's expiry deadline is that window (§ 21.2).
+    pub fn membership_ttl(&self) -> Duration {
+        self.swim_suspicion_timeout
     }
 }

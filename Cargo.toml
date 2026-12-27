@@ -1,10 +1,10 @@
 [package]
 name = "clustard"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 
 [features]
-default = ["postgres", "cassandra", "redis", "test-util"]
+default = ["postgres", "cassandra", "redis", "replicated", "test-util"]
 # Postgres coordination store (DESIGN § 14): the driver deps plus the
 # serde-free catalog parser (`toml_edit`, parse-only — ADR-0003 spirit).
 postgres = ["dep:deadpool-postgres", "dep:tokio-postgres", "dep:toml_edit"]
@@ -16,12 +16,23 @@ cassandra = ["dep:scylla", "dep:toml_edit"]
 # features, plus the same parse-only catalog parser. Default features
 # stay on: no TLS is among them (plaintext posture, parent ADR-0006/7).
 redis = ["dep:redis", "dep:toml_edit"]
+# Replicated coordination store (DESIGN § 21): foca's SWIM engine over
+# the framed TCP transport, no external service. foca runs with its
+# `std` feature only — no serde, no postcard codec (ADR-0003 spirit);
+# the hand-rolled foca codec and the lease replica live in
+# `topology::replicated`. `bytes` is not used by our codec directly —
+# foca's `Codec` trait signatures speak `bytes::{Buf, BufMut}`.
+replicated = ["dep:foca", "dep:rand", "dep:bytes"]
 # Shared in-process store pair for multi-node tests (DESIGN § 5).
 test-util = []
 
 [dependencies]
 async-trait = "0.1.92"
 deadpool-postgres = { version = "0.14", optional = true }
+# Shared RNG for the foca engine's constructor (the `replicated`
+# feature). Dev/tests use the same version — one rand in the tree.
+rand = { version = "0.10", features = ["std_rng"], optional = true }
+foca = { version = "2.0.0", default-features = false, features = ["std"], optional = true }
 redis = { version = "1.8.5", features = ["script", "connection-manager", "tokio-comp"], optional = true }
 scylla = { version = "1.10.0", optional = true }
 thiserror = "2.0.21"
@@ -32,7 +43,8 @@ toml_edit = { version = "0.25", default-features = false, features = [
 ], optional = true }
 tracing = "0.1.45"
 twox-hash = "2.1.5"
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.29.3", features = ["v4", "v7"] }
+bytes = { version = "1.12.2", optional = true }
 
 [dev-dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
@@ -46,4 +58,4 @@ tracing-subscriber = "0.3.24"
 [[example]]
 name = "benchmark"
 path = "examples/benchmark/main.rs"
-required-features = ["postgres", "cassandra", "redis", "test-util"]
+required-features = ["postgres", "cassandra", "redis", "replicated", "test-util"]

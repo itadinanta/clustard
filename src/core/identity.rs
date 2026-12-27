@@ -25,8 +25,17 @@ pub struct NodeIdentity {
 impl NodeIdentity {
     /// Name from the argument, or from `CLUSTARD_NODE_NAME` when empty, or
     /// the `DEFAULT_NODE_NAME` constant when neither is set; a fresh
-    /// random boot id (UUIDv4, never persisted); empty address until the
-    /// node sets it.
+    /// random boot id (never persisted); empty address until the node
+    /// sets it.
+    ///
+    /// The boot id is a **UUIDv7** (millisecond-ordered random): the
+    /// replicated backend's incarnation-conflict rule compares boot ids
+    /// by bytes, and a random UUIDv4 loses that comparison against the
+    /// id a peer remembers for the name half the time, locking a
+    /// restarted node out permanently (DESIGN § 21.6, clustard ADR-0001
+    /// amendment). The store-backed backends never order boot ids, so
+    /// they are unaffected (equality-only semantics per § 2 hold there
+    /// unchanged).
     pub fn new(node_id: impl Into<String>) -> Self {
         let node_id: String = node_id.into();
         let node_id = match node_id.as_str() {
@@ -44,7 +53,7 @@ impl NodeIdentity {
         };
         Self {
             node_id,
-            boot_id: Uuid::new_v4(),
+            boot_id: Uuid::now_v7(),
             address: String::new(),
         }
     }
@@ -65,7 +74,9 @@ impl NodeIdentity {
         &self.node_id
     }
 
-    /// Unique per process start; equality only, never ordered (§ 2).
+    /// Unique per process start; equality on the store-backed backends,
+    /// byte-ordered on the replicated one (newer incarnation wins,
+    /// DESIGN § 21.6 — UUIDv7 makes that order real, § 2).
     pub fn boot_id(&self) -> Uuid {
         self.boot_id
     }

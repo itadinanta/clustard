@@ -12,16 +12,17 @@ Q1–Q5 resolved).
 This file keeps **current state and constraints only**. Per-session history
 goes to the git log.
 
-## Status (as of 2026-12-24)
+## Status (as of 2026-12-26)
 
-- Single crate `clustard` v0.4.0, edition 2024, **one directory per
+- Single crate `clustard` v0.5.0, edition 2024, **one directory per
   module** (`core/`, `topology/`, `mapping/`, `serialization/`,
   `transport/`, `routing/`, `api/`), public API re-exported at the crate
   root. Stages 1–2 (DESIGN § 18) are implemented and green (coordination
   core + ask/tell fabric; `benchmark` example runs ping/roundrobin, by
   default on one stub node over loopback, or as an in-process N-node
-  cluster over loopback TCP via `--backend memory|postgresql|cassandra|redis
-  --nodes N`). **Stage 3 landed 2026-12-24** (committed):
+  cluster over loopback TCP via `--backend
+  memory|postgresql|cassandra|redis|replicated --nodes N`). **Stage 3
+  landed 2026-12-24** (committed):
   `PostgresStore` (feature `postgres`, default) implements
   both store traits from the `query/queries.toml` catalog; live backend
   suite `tests/postgres_store.rs` and three-node fabric suites
@@ -54,19 +55,47 @@ goes to the git log.
   `--databases 32`).
   Quality gates (`test`, `clippy --all-targets`, `fmt --check`, rustdoc
   `-D warnings`, both with and without default features) pass.
-- **2026-12-26: replicated-backend design landed (docs only, no code,
-  uncommitted).** DESIGN § 21 + REQUIREMENTS (R-MEM-7..10, R-SED-1..5,
+- **2026-12-26: replicated-backend design landed (docs).** DESIGN § 21 +
+  REQUIREMENTS (R-MEM-7..10, R-SED-1..5,
   R-LSE-7..8, R-TRN-8, R-TST-7, Q9) + this repo's own `docs/adr/` with
   **clustard ADR-0001** (`0001-swim-engine-foca.md`: foca 2.x as SWIM
-  engine of an opt-in `ReplicatedStore`, feature `gossip`) —
+  engine of an opt-in `ReplicatedStore`, feature `replicated`) —
   **Accepted by the owner 2026-12-26, committed**; same-day owner
   ruling narrowed the seed model (explicit `host:port` gossip
   addresses, retry-forever join, self-removal, pre-discovery-only Stub
   fallback, headless-Service compatibility verified — DESIGN § 21.5).
+  Same-day **naming ruling**: the backend/feature is **`replicated`**,
+  not "gossip" — "gossip" is the mechanism word only.
   Open Q9 items: feature default, suspect-as-live, UDP carrier,
   advisory-Exclusive confirmation. Unqualified "ADR-0001" elsewhere
   still means the **parent** rnkr-rs ADR; the local one is always
   "clustard ADR-0001".
+- **`ReplicatedStore` landed 2026-12-26** (feature `replicated`,
+  default; DESIGN § 21 now **[verified]**, uncommitted): foca 2.0 SWIM
+  state machine owned by one swim task (timers → tokio time,
+  `start_paused`-deterministic), hand-rolled foca `Codec` + lease-row/
+  digest wire codecs in `serialization/replicated.rs` (no serde), a
+  **second listener** on `gossip_addr` speaking § 6 frames + § 8 Hello
+  to the reserved targets `b"\x00clustard:swim"` (Tell) and
+  `\x00clustard:state` (digest Ask→Answer) — fabric rejects the
+  reserved prefix; lease replica with placement-gated grants, LWW merge
+  (epoch → tombstone → boot id) plus a per-row **seq issuance counter**
+  that guards same-holder re-delivery (foca cached-broadcast
+  re-forwarding would otherwise revive expired leases forever),
+  tombstone collapse to a Gone epoch floor, xxHash64 seed `CLST+1`
+  digest pull per random peer; seeds = explicit `host:port` with an
+  injectable resolver, self-filter, empty/self-only ⇒ single-node,
+  retry-forever join, re-discovery tick; graceful leave =
+  drain-and-ack (250 ms flush window after foca `leave_cluster`,
+  `leave()` awaits the ack, 2 s budget) — without the flush a process
+  exit killed the Down broadcast mid-write (~16-ping stale views at
+  peers). UUIDv7 boot ids (greatest-boot projection tie-break).
+  Always-running suites `tests/replicated_store.rs` (14) +
+  `tests/fabric_replicated.rs` (6, drop-in proof); `benchmark` gained
+  `--backend replicated`, `--seed host:port` (repeatable), `--name`
+  (cross-process runs; seeded nodes wait for join before pinging).
+  Version bumped **0.4.0 → 0.5.0** (new public surface: config,
+  feature, reserved target namespace; owner commits).
 - The design's two halves: Layer 1 (coordination core) is a **port** of
   verified rnkr-rs code (Stage 1–2, its tests green 2026-12-17); Layer 2
   (ask/tell fabric) is **proposed**, unverified until its tests exist —
@@ -157,6 +186,8 @@ clarifications 2026-12-22, mechanics in DESIGN.md):
    dev Cassandra 5 (both landed 2026-12-24).
 4. Exclusive-ownership lease policy (`MsgCtx.epoch`), hardening, rnkr-rs
    adoption spike.
+5. Replicated backend: foca SWIM + replicated lease table, feature
+   `replicated`, always-running suites (landed 2026-12-26).
 
 ## Conventions (owner rules)
 

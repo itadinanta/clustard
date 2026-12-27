@@ -61,6 +61,13 @@ pub enum Error {
     /// The node is shutting down.
     #[error("node is shutting down")]
     Shutdown,
+    /// The node is no longer part of the cluster: the replicated backend's
+    /// gossip layer declared it Down and it removed itself (clustard
+    /// ADR-0001 amendment, DESIGN § 21.5). Store operations fail fast —
+    /// the process should exit and be restarted by its supervisor, which
+    /// re-joins with a fresh incarnation.
+    #[error("node removed from cluster: {0}")]
+    LeftCluster(String),
 }
 
 /// Convenience alias for clustard results (ported from rnkr-rs

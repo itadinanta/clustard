@@ -177,8 +177,9 @@ part).
 ## Consequences
 
 - New mandatory-in-feature dependency: `foca` (pulls `bytes`, `rand` into
-  the normal tree — `rand` is currently dev-only). Feature `gossip`
-  (proposed default-on, like the other store backends; open question).
+  the normal tree — `rand` was dev-only until the 2026-12-26
+  implementation). Feature `replicated`
+  (ships default-on, like the other store backends; § 21.6).
   MPL-2.0 license enters the dependency set (file-level copyleft; no
   license obligations triggered for downstream users of clustard).
 - The wire format of gossip is *ours* (our `Codec` inside our frames), so
@@ -196,9 +197,13 @@ part).
 
 ## Open questions
 
-- Ship feature `gossip` default-on (consistency with postgres/cassandra/
-  redis) or default-off (new, experimental)?
-- Projection liveness: `Alive ∪ Suspect` (design default, flap-averse) or
+- ~~Ship feature `gossip` default-on…~~ **Settled by naming ruling
+  2026-12-26 + implementation**: the feature ships as `replicated`
+  ("gossip" is the mechanism word, not the name), default-on
+  (consistency with postgres/cassandra/
+  redis) — flip to default-off if the owner wants experimental gating.
+- Projection liveness: `Alive ∪ Suspect` (design default, flap-averse;
+  implemented this way) or
   `Alive` only (faster exclusion)?
 - ~~A `kube`-based seed source…~~ **Resolved 2026-12-26**: the owner's
   seed model (explicit `host:port` gossip addresses, R-SED-1..3) plus

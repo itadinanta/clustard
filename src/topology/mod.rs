@@ -19,6 +19,9 @@ mod cassandra;
 #[cfg(feature = "redis")]
 mod redis;
 
+#[cfg(feature = "replicated")]
+mod replicated;
+
 #[cfg(any(feature = "postgres", feature = "cassandra", feature = "redis"))]
 mod catalog;
 
@@ -36,3 +39,6 @@ pub use postgres::{ClusterSchema, PostgresStore};
 
 #[cfg(feature = "redis")]
 pub use redis::{DEFAULT_URL, RedisConfig, RedisStore};
+
+#[cfg(feature = "replicated")]
+pub use replicated::{ReplicatedStore, SeedResolver, SystemSeedResolver};

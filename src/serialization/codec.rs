@@ -500,12 +500,12 @@ pub(crate) fn check_frame_caps(frame: &Frame, config: &Config) -> Result<()> {
     }
 }
 
-fn write_blob16(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn write_blob16(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
     out.extend_from_slice(bytes);
 }
 
-fn write_blob32(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn write_blob32(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     out.extend_from_slice(bytes);
 }

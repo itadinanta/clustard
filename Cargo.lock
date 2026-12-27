@@ -238,11 +238,13 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clustard"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "clap",
  "deadpool-postgres",
+ "foca",
  "rand 0.10.5",
  "redis",
  "scylla",
@@ -480,6 +482,16 @@ name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+
+[[package]]
+name = "foca"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfdf03bd44a0044a679493054cf0a78696bcb8dc4140dadaa350af0a04b3bbe1"
+dependencies = [
+ "bytes",
+ "rand 0.10.5",
+]
 
 [[package]]
 name = "foldhash"

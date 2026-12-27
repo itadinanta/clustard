@@ -8,7 +8,10 @@
 //! store over real loopback TCP: [`MemoryStore`] (feature `test-util`,
 //! one in-process table set), [`PostgresStore`], [`CassandraStore`] and
 //! [`RedisStore`] (live database, fresh schema/keyspace/db per run,
-//! dropped or flushed at teardown).
+//! dropped or flushed at teardown), and [`ReplicatedStore`] (feature
+//! `replicated`, no database at all: the tables are replicated through
+//! the gossip plane — nodes chain-seed on each other's gossip ports by
+//! default, or join an existing swarm through `--seed`).
 //! Each node reserves a loopback port and hands the same address to the
 //! store (stamped into the membership row — `heartbeat` carries no
 //! address) and the builder (the TCP peer listener it binds right
@@ -25,8 +28,8 @@ use std::{
 use clap::{Args, ValueEnum};
 use clustard::{
     CassandraConfig, CassandraStore, ClusterNode, ClusterSchema, Config, Factory, LeaseStore,
-    MembershipStore, MemoryStore, NodeIdentity, PostgresStore, RedisConfig, RedisStore, StubStore,
-    TargetId,
+    MembershipStore, MemoryStore, NodeIdentity, PostgresStore, RedisConfig, RedisStore,
+    ReplicatedConfig, ReplicatedStore, StubStore, TargetId,
 };
 
 /// The address the single stub node stamps into its membership row;
@@ -51,6 +54,12 @@ const DEV_DB: &str = "rnkr";
 /// which additionally require `--databases 32`).
 const BENCHMARK_DB: u8 = 15;
 
+/// How long a `replicated` node with seeds waits for the gossip join
+/// ack before starting anyway (the join loop retries forever, R-SED-2;
+/// the wait only front-loads what the run would otherwise hit on its
+/// first `allocate`).
+const SEED_JOIN_WAIT: Duration = Duration::from_secs(5);
+
 /// Coordination backend for a benchmark run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(super) enum Backend {
@@ -66,6 +75,8 @@ pub(super) enum Backend {
     Cassandra,
     /// live Redis/Valkey, nodes over loopback TCP
     Redis,
+    /// no database: replicated tables over the gossip plane
+    Replicated,
 }
 
 impl std::fmt::Display for Backend {
@@ -76,6 +87,7 @@ impl std::fmt::Display for Backend {
             Self::Postgresql => "postgresql",
             Self::Cassandra => "cassandra",
             Self::Redis => "redis",
+            Self::Replicated => "replicated",
         })
     }
 }
@@ -88,7 +100,8 @@ impl std::fmt::Display for Backend {
 #[derive(Args, Debug)]
 pub(super) struct ClusterOpts {
     /// coordination backend: stub (single node, loopback carrier),
-    /// memory (shared in-process tables), postgresql, cassandra, redis
+    /// memory (shared in-process tables), postgresql, cassandra, redis,
+    /// replicated (gossip, no database)
     #[arg(long, value_enum, default_value_t)]
     pub(super) backend: Backend,
 
@@ -119,6 +132,18 @@ pub(super) struct ClusterOpts {
     /// database password for the postgresql backend
     #[arg(long, value_name = "PASSWORD", default_value = DEV_DB)]
     pub(super) db_password: String,
+
+    /// gossip seed `host:port` for the replicated backend (repeatable;
+    /// default: none — the in-process nodes chain-seed on each other,
+    /// node 2 on node 1, node 3 on node 2, …)
+    #[arg(long = "seed", value_name = "HOST:PORT")]
+    pub(super) seed: Vec<String>,
+
+    /// node-name base for the run (nodes are `{base}-1` … `{base}-N`;
+    /// distinct processes joining one replicated swarm must pick
+    /// distinct bases, member identity is the name)
+    #[arg(long, value_name = "BASE")]
+    pub(super) name: Option<String>,
 }
 
 /// Resolve the `(--backend, --nodes)` pair to the node count: the
@@ -233,7 +258,8 @@ async fn flush_redis_db(url: &str) -> Result<(), redis::RedisError> {
 
 impl Cluster {
     /// Start nodes named `{name_base}-1` … `{name_base}-{N}` on the
-    /// selected backend and wait for the cluster to form. `factories`
+    /// selected backend and wait for the cluster to form (`--name`
+    /// overrides `name_base` — the per-subcommand default). `factories`
     /// holds one factory per node in node order (the ring keeps the
     /// concrete handles to attach per-node clients). Any failure shuts
     /// down what came up and drops the per-run schema/keyspace first.
@@ -243,6 +269,7 @@ impl Cluster {
         factories: Vec<Arc<dyn Factory>>,
         config: Config,
     ) -> Result<Self, String> {
+        let name_base = opts.name.as_deref().unwrap_or(name_base);
         let count = plan(opts)?;
         assert_eq!(factories.len(), count, "one factory per node");
         let mut nodes: Vec<Arc<ClusterNode>> = Vec::with_capacity(count);
@@ -391,6 +418,65 @@ impl Cluster {
                         );
                     }
                 }
+                Backend::Replicated => {
+                    // No database: every node keeps a full replica of
+                    // both tables and converges over the gossip plane.
+                    // Each node binds a kernel-assigned gossip port;
+                    // without `--seed` the in-process nodes chain-seed
+                    // (node i on node i-1), with `--seed` they join an
+                    // external swarm through the given addresses.
+                    let mut gossip_addrs: Vec<String> = Vec::new();
+                    for (index, factory) in factories.into_iter().enumerate() {
+                        let name = node_name(name_base, index + 1);
+                        let fabric = reserve_addr().await;
+                        let identity =
+                            NodeIdentity::with_boot_id(&name, uuid::Uuid::now_v7(), fabric.clone());
+                        let seeds = if opts.seed.is_empty() {
+                            match index {
+                                0 => Vec::new(),
+                                previous => vec![gossip_addrs[previous - 1].clone()],
+                            }
+                        } else {
+                            opts.seed.clone()
+                        };
+                        // The store moves `seeds` into the config;
+                        // keep what the join wait needs.
+                        let seed_label = seeds.join(", ");
+                        let has_seeds = !seeds.is_empty();
+                        let store = ReplicatedStore::bind(
+                            &identity,
+                            ReplicatedConfig {
+                                seeds,
+                                gossip_addr: ([127, 0, 0, 1], 0).into(),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .map_err(|err| connect_err(&name, err))?;
+                        let gossip = store.gossip_addr().to_string();
+                        println!("node {name} gossip at {gossip}");
+                        gossip_addrs.push(gossip);
+                        // Joining an external swarm (or an in-process
+                        // chain) settles through the join loop
+                        // asynchronously. Wait for the ack so the run's
+                        // `allocate` probes its ephemeral ids against
+                        // the settled view: an id probed on a
+                        // single-node view can move to a peer once the
+                        // view grows (§ 9's accepted limitation). A
+                        // seedless node has nobody to ack from (a lone
+                        // starter, or a chain head) — skip the wait.
+                        if has_seeds && !wait_joined(&store).await {
+                            eprintln!(
+                                "node {name}: gossip join not acknowledged after \
+                                 {SEED_JOIN_WAIT:?} (seed {seed_label} unreachable?); \
+                                 continuing as a possibly-lone node",
+                            );
+                        }
+                        nodes.push(
+                            start_node_as(identity, store, Some(fabric), factory, config).await?,
+                        );
+                    }
+                }
             }
             Ok(())
         }
@@ -400,7 +486,13 @@ impl Cluster {
             teardown.run().await;
             return Err(err);
         }
-        if let Err(err) = wait_for_formation(&nodes, count, config.poll_interval).await {
+        // A replicated run joining an external swarm legitimately sees
+        // more members than this process started: formation there is
+        // "at least the local nodes", not equality.
+        let external_swarm = matches!(opts.backend, Backend::Replicated) && !opts.seed.is_empty();
+        if let Err(err) =
+            wait_for_formation(&nodes, count, config.poll_interval, external_swarm).await
+        {
             shutdown_all(&nodes).await;
             teardown.run().await;
             return Err(err);
@@ -424,6 +516,20 @@ impl Cluster {
         shutdown_all(&self.nodes).await;
         self.teardown.run().await;
     }
+}
+
+/// Poll [`ReplicatedStore::is_joined`] until a peer acknowledges the
+/// join or the budget runs out (`true` once joined, `false` on
+/// timeout).
+async fn wait_joined(store: &ReplicatedStore) -> bool {
+    let deadline = Instant::now() + SEED_JOIN_WAIT;
+    while !store.is_joined() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    true
 }
 
 /// The node whose current view hosts `target` — a node may only send as
@@ -466,10 +572,25 @@ async fn start_node<S: MembershipStore + LeaseStore + 'static>(
     factory: Arc<dyn Factory>,
     config: Config,
 ) -> Result<Arc<ClusterNode>, String> {
+    start_node_as(NodeIdentity::new(name), store, addr, factory, config).await
+}
+
+/// [`start_node`] with a pre-built identity — the replicated backend
+/// binds the store with the very identity (name, boot id **and**
+/// fabric address) the builder must also run, so the gossip rows carry
+/// the live listener address.
+async fn start_node_as<S: MembershipStore + LeaseStore + 'static>(
+    identity: NodeIdentity,
+    store: Arc<S>,
+    addr: Option<String>,
+    factory: Arc<dyn Factory>,
+    config: Config,
+) -> Result<Arc<ClusterNode>, String> {
+    let name = identity.node_id().to_string();
     let membership: Arc<dyn MembershipStore> = store.clone();
     let leases: Arc<dyn LeaseStore> = store;
     let builder = ClusterNode::builder()
-        .identity(NodeIdentity::new(name))
+        .identity(identity)
         .stores(membership, leases)
         .factory(factory)
         .config(config);
@@ -486,10 +607,13 @@ async fn start_node<S: MembershipStore + LeaseStore + 'static>(
 /// Wait until every node's view holds all `want` members (the cluster
 /// formed). The budget scales with `poll_interval`: a new member shows
 /// up in every peer's view within one poll tick after its heartbeat.
+/// `at_least` relaxes equality to `>=` for runs joining an external
+/// swarm (extra members are the point there).
 async fn wait_for_formation(
     nodes: &[Arc<ClusterNode>],
     want: usize,
     poll_interval: Duration,
+    at_least: bool,
 ) -> Result<(), String> {
     let budget = poll_interval * (want as u32 + 1) + Duration::from_secs(5);
     let started = Instant::now();
@@ -498,7 +622,13 @@ async fn wait_for_formation(
         for node in nodes {
             sizes.push(node.view().await.len());
         }
-        if sizes.iter().all(|size| *size == want) {
+        if sizes.iter().all(|size| {
+            if at_least {
+                *size >= want
+            } else {
+                *size == want
+            }
+        }) {
             return Ok(());
         }
         if started.elapsed() >= budget {
