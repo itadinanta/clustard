@@ -2,6 +2,11 @@
 name = "clustard"
 version = "0.5.0"
 edition = "2024"
+description = "Membership + rendezvous (HRW) placement + store-backed leases with a generic ask/tell binary message fabric"
+license = "Apache-2.0"
+repository = "https://github.com/itadinanta/clustard"
+keywords = ["clustering", "membership", "rendezvous-hashing", "leases", "gossip"]
+categories = ["network-programming", "concurrency"]
 
 [features]
 default = ["postgres", "cassandra", "redis", "replicated", "test-util"]

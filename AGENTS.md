@@ -12,7 +12,7 @@ Q1–Q5 resolved).
 This file keeps **current state and constraints only**. Per-session history
 goes to the git log.
 
-## Status (as of 2026-12-26)
+## Status (as of 2026-12-27)
 
 - Single crate `clustard` v0.5.0, edition 2024, **one directory per
   module** (`core/`, `topology/`, `mapping/`, `serialization/`,
@@ -96,6 +96,23 @@ goes to the git log.
   (cross-process runs; seeded nodes wait for join before pinging).
   Version bumped **0.4.0 → 0.5.0** (new public surface: config,
   feature, reserved target namespace; owner commits).
+- **2026-12-27: publication files landed (uncommitted, owner
+  commits).** `LICENSE` (canonical Apache-2.0 text from apache.org,
+  byte-identical except the appendix placeholder → "Copyright 2026
+  Nicola Orru" — user rulings: file named `LICENSE`, not `LICENSE.md`;
+  text never reflowed); `README.md` (end-user: capabilities, limitations,
+  docs map, dependency/feature table, provenance paragraph — mostly
+  implemented with the locally hosted Qwen3.8 model + OpenCode, directed
+  spec→design→implementation); `docs/QuickStart.md` (benchmark
+  walkthrough: stub, in-process N-node backends, cross-process replicated
+  swarm with `--name`/`--seed`/`--ephemeral`, roundrobin tell ring, source
+  pointers to `examples/benchmark/{cluster,ping,roundrobin}.rs`);
+  Cargo.toml crates.io metadata (`license = "Apache-2.0"`, description,
+  repository, keywords, categories). Dependency license scan over the
+  full normal+build tree (161 crates): all compatible with Apache-2.0
+  distribution — notable: **foca 2.0 (MPL-2.0**, file-level copyleft,
+  noted in README), xxhash-rust (BSL-1.0), Unicode-3.0 texts; no
+  GPL/LGPL present.
 - The design's two halves: Layer 1 (coordination core) is a **port** of
   verified rnkr-rs code (Stage 1–2, its tests green 2026-12-17); Layer 2
   (ask/tell fabric) is **proposed**, unverified until its tests exist —
