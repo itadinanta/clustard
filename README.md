@@ -1,11 +1,12 @@
-# clustard
+# Clustard
 
-Membership + rendezvous (HRW) placement + store-backed leases, with a
-generic **ask/tell** binary message layer on top. A Rust library for
-running an application as a shardable cluster of single-writer actors:
+A Rust library for running an application as a shardable cluster of single-writer actors:
 every target id is deterministically placed on one live node, messages
 route to their owner, and liveness/ownership are decided by a
-coordination store (or a gossip plane) — never by application clocks.
+coordination store (or a gossip plane).
+
+Provides membership + rendezvous (HRW) placement + store-backed leases, with a
+generic **ask/tell** binary message layer on top.
 
 Status: **0.x, unstable**. The coordination core and the ask/tell fabric
 are implemented and tested (see `docs/DESIGN.md` § 18 for the staged
