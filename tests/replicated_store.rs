@@ -90,6 +90,36 @@ fn open_resolver() -> Arc<dyn SeedResolver> {
     resolver
 }
 
+/// Resolves every seed name to the **current whole list** behind a
+/// lock — the multi-A-record headless-Service model: pods come and go,
+/// and each `resolve()` must observe the current answer set.
+struct DynamicResolver {
+    addrs: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+}
+
+impl DynamicResolver {
+    /// (resolver, handle); swap the answer set through the handle.
+    fn new() -> (Arc<Self>, Arc<std::sync::Mutex<Vec<SocketAddr>>>) {
+        let addrs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Arc::new(Self {
+                addrs: Arc::clone(&addrs),
+            }),
+            addrs,
+        )
+    }
+}
+
+impl SeedResolver for DynamicResolver {
+    fn resolve(
+        &self,
+        _seed: &str,
+    ) -> Pin<Box<dyn Future<Output = clustard::Result<Vec<SocketAddr>>> + Send + 'static>> {
+        let addrs = Arc::clone(&self.addrs);
+        Box::pin(async move { Ok(addrs.lock().expect("test resolver lock").clone()) })
+    }
+}
+
 /// Ports for addresses this suite **never listens on** (fabric slots,
 /// placeholder seeds): a private counter below the kernel ephemeral
 /// range, so the reserved-then-dropped `:0` dance can never hand the
@@ -131,6 +161,26 @@ async fn bind_node(name: &str, cfg: ReplicatedConfig, seeds: Vec<String>) -> Nod
         ..cfg
     };
     let store = ReplicatedStore::bind_with_resolver(&identity, cfg, open_resolver())
+        .await
+        .expect("bind replicated store");
+    Node { store, identity }
+}
+
+/// Like [`bind_node`] with an injected resolver (the seed string is
+/// whatever the resolver maps; here the whole answer set is shared).
+async fn bind_node_with(
+    name: &str,
+    cfg: ReplicatedConfig,
+    seeds: Vec<String>,
+    resolver: Arc<dyn SeedResolver>,
+) -> Node {
+    let identity = node_identity(name);
+    let cfg = ReplicatedConfig {
+        seeds,
+        gossip_addr: loopback(0),
+        ..cfg
+    };
+    let store = ReplicatedStore::bind_with_resolver(&identity, cfg, resolver)
         .await
         .expect("bind replicated store");
     Node { store, identity }
@@ -300,6 +350,74 @@ async fn self_only_seed_list_binds_single_node() {
     .expect("self-only seeds must bind (R-SED-4)");
     assert_eq!(store.members().await.expect("members").len(), 1);
     assert!(!store.is_joined());
+}
+
+/// One seed **name** resolving to several addresses (the headless
+/// Service model, R-SED-1/R-SED-5): every resolved address is an
+/// individual seed candidate, so a dead first address must not stop
+/// the join against a live later one.
+#[tokio::test(start_paused = true)]
+async fn multi_address_seed_announces_every_candidate() {
+    let a = bind_node("a", fast_cfg(), Vec::new()).await;
+    let live = a.store.gossip_addr();
+    // Two never-listened addresses ahead of the live one: announcing
+    // only the first candidate (or stopping at the first dial failure)
+    // would leave `b` outside the cluster forever.
+    let dead = vec![loopback(next_free_port()), loopback(next_free_port())];
+    let (resolver, answer) = DynamicResolver::new();
+    *answer.lock().expect("test resolver lock") =
+        dead.into_iter().chain([live]).collect::<Vec<_>>();
+
+    let b = bind_node_with("b", fast_cfg(), vec!["svc:1".into()], resolver).await;
+    wait_views(&[&a.store, &b.store], &["a", "b"], Duration::from_secs(30)).await;
+    assert!(b.store.is_joined(), "joined through the live candidate");
+}
+
+/// The seed name resolving to **self only** (a headless Service whose
+/// record set holds nothing else yet) is not a terminal single-node
+/// decision: the join loop keeps re-resolving, and when the answer set
+/// later gains a peer's address the node joins without a restart.
+#[tokio::test(start_paused = true)]
+async fn self_only_seed_answer_keeps_polling_and_joins_later() {
+    let (resolver, answer) = DynamicResolver::new();
+    let b = bind_node_with("b", fast_cfg(), vec!["svc:1".into()], resolver).await;
+    // Publish self as the only A record; several backoff rounds pass
+    // in "alone" state.
+    let b_gossip = b.store.gossip_addr();
+    *answer.lock().expect("test resolver lock") = vec![b_gossip];
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(b.store.members().await.expect("members").len(), 1);
+    assert!(!b.store.is_joined());
+
+    // The peer appears in the answer set alongside self (the
+    // self-filter must not drop the rest of the list).
+    let a = bind_node("a", fast_cfg(), Vec::new()).await;
+    *answer.lock().expect("test resolver lock") = vec![b_gossip, a.store.gossip_addr()];
+    wait_views(&[&a.store, &b.store], &["a", "b"], Duration::from_secs(30)).await;
+    assert!(
+        b.store.is_joined(),
+        "polling after a self-only answer joins later"
+    );
+}
+
+/// A node whose seed list resolves to self only keeps **serving** the
+/// gossip listener: a peer that knows its address can onboard it, and
+/// both views converge (the self-only state never closes the door).
+#[tokio::test(start_paused = true)]
+async fn self_only_seed_node_is_discoverable_by_peers() {
+    let (resolver, answer) = DynamicResolver::new();
+    let a = bind_node_with("a", fast_cfg(), vec!["svc:1".into()], resolver).await;
+    let a_gossip = a.store.gossip_addr();
+    *answer.lock().expect("test resolver lock") = vec![a_gossip];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!a.store.is_joined());
+
+    let b = bind_node("b", fast_cfg(), vec![a_gossip.to_string()]).await;
+    wait_views(&[&a.store, &b.store], &["a", "b"], Duration::from_secs(30)).await;
+    assert!(
+        a.store.is_joined(),
+        "the self-only node was onboarded by the peer"
+    );
 }
 
 #[tokio::test(start_paused = true)]

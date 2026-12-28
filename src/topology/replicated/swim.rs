@@ -400,7 +400,8 @@ impl SwimShared {
     }
 
     /// Install the boot identity (once) and seed the projection with
-    /// self — the single-node view before any conversation happens.
+    /// self — the alone view before any conversation happens (not a
+    /// mode: the join loop keeps polling, § 21.5).
     pub(crate) fn set_self(&self, id: SwarmId) {
         let row = member_row(&id);
         *self.rows.lock().expect("swim rows lock") = vec![(row, id.gossip)];
@@ -446,8 +447,10 @@ impl SwimShared {
         self.left.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn set_left(&self) {
-        self.left.store(true, Ordering::SeqCst);
+    /// Mark this node as gone; returns whether this call was the
+    /// first flip (foca can deliver `Defunct` more than once).
+    pub(crate) fn set_left(&self) -> bool {
+        !self.left.swap(true, Ordering::SeqCst)
     }
 
     pub(crate) fn set_leaving(&self) {
@@ -464,9 +467,16 @@ impl SwimShared {
     }
 
     /// Flip the joined flag + watch (called by the swim loop on foca
-    /// `Active`/`Idle`).
+    /// `Active`/`Idle`), journalling the transitions at INFO.
     fn set_joined(&self, joined: bool) {
-        self.joined.store(joined, Ordering::SeqCst);
+        let prev = self.joined.swap(joined, Ordering::SeqCst);
+        if prev != joined {
+            if joined {
+                tracing::info!("topology: joined the cluster (gossip)");
+            } else {
+                tracing::info!("topology: no live peers remain; resuming seed discovery (§ 21.5)");
+            }
+        }
         self.joined_tx.send_replace(joined);
     }
 }
@@ -596,19 +606,21 @@ impl Runtime<SwarmId> for SwimRuntime {
                 // (headless-Service replacement, § 21.5).
                 self.shared.set_joined(false);
             }
-            Notification::Defunct => {
-                if self.shared.is_leaving() {
+            Notification::Defunct => match (self.shared.set_left(), self.shared.is_leaving()) {
+                // foca may deliver `Defunct` repeatedly; journal once.
+                (true, true) => {
                     // Our own `leave_cluster` ends Undead too — the
                     // expected tail of a graceful exit.
-                    tracing::debug!("gossip: self-initiated leave completed");
-                } else {
+                    tracing::info!("topology: left the cluster (graceful leave completed)");
+                }
+                (true, false) => {
                     tracing::error!(
-                        "gossip: this node was declared Down by the cluster; \
+                        "topology: this node was declared Down by the cluster; \
                          removing itself (fail fast, supervisor restarts)"
                     );
                 }
-                self.shared.set_left();
-            }
+                (false, _) => {}
+            },
             // MemberUp/MemberDown/Rename/Rejoin: the projection is
             // rebuilt from the member map after every loop event.
             _ => {}

@@ -15,7 +15,7 @@
 //! connections → drop pending asks with `Shutdown` (R-OPS-2).
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -358,7 +358,7 @@ fn spawn_poll_loop(
                     let new_view = ClusterView::new(members);
                     let changed = view.read().await.content_hash() != new_view.content_hash();
                     if changed {
-                        apply_view(&view, &registry, &pool, new_view).await;
+                        apply_view(&me, &view, &registry, &pool, new_view).await;
                     }
                 }
                 Err(err) => {
@@ -372,8 +372,12 @@ fn spawn_poll_loop(
 
 /// Swap the view and react (rnkr `apply_view` analogue): registry
 /// ephemeral move-out scan, then the swap, then close connections to
-/// departed members (R-MEM-6, § 3.1, § 10).
+/// departed members (R-MEM-6, § 3.1, § 10). Topology changes — members
+/// appearing, disappearing, or reappearing under a new boot id — are
+/// journalled at INFO (self's first appearance in its own view is not
+/// a change and stays silent).
 async fn apply_view(
+    me: &NodeIdentity,
     view: &Arc<RwLock<ClusterView>>,
     registry: &Arc<Registry>,
     pool: &Arc<PeerPool>,
@@ -381,17 +385,43 @@ async fn apply_view(
 ) {
     let departed: Vec<String> = {
         let current = view.read().await;
+        let old: HashMap<&str, &str> = current
+            .members()
+            .iter()
+            .map(|m| (m.node_id.as_str(), m.boot_id.as_str()))
+            .collect();
         let live: HashSet<&str> = new_view
             .members()
             .iter()
             .map(|m| m.node_id.as_str())
             .collect();
-        current
+        let departed: Vec<String> = current
             .members()
             .iter()
             .filter(|m| !live.contains(m.node_id.as_str()))
             .map(|m| m.node_id.clone())
-            .collect()
+            .collect();
+        for m in new_view.members() {
+            match old.get(m.node_id.as_str()) {
+                // Self appearing in its own first view is boot, not a
+                // join.
+                None if m.node_id == me.node_id() => {}
+                None => {
+                    tracing::info!(
+                        node = %m.node_id, address = %m.address,
+                        "topology: member joined"
+                    )
+                }
+                Some(boot) if boot != &m.boot_id => {
+                    tracing::info!(
+                        node = %m.node_id, old_boot = %boot, new_boot = %m.boot_id,
+                        "topology: member restarted (new incarnation)"
+                    )
+                }
+                Some(_) => {}
+            }
+        }
+        departed
     };
     tracing::debug!(
         members = new_view.len(),
@@ -405,7 +435,7 @@ async fn apply_view(
     // Drop conns to nodes no longer in the view (R-MEM-6); their traffic
     // is gone, redial happens lazily if a row reappears.
     for name in departed {
-        tracing::debug!(peer = %name, "member departed; closing peer connection");
+        tracing::info!(peer = %name, "topology: member departed; closing peer connection");
         pool.close(&name);
     }
 }

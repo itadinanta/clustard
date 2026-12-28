@@ -646,7 +646,7 @@ clustard/
                         # digest exchange
         state.rs        # lease replica: LWW merge, floors, seq, digests
         seeds.rs        # seed list (host:port), resolver seam,
-                        # self-filter, single-node fallback decision
+                        # self-filter, retry-forever join loop
     mapping/            # target → node mapping
       view.rs           # ClusterView, HRW score, content hash (+ golden tests)
       lease.rs          # LeaseStore trait (target lease table), Epoch
@@ -794,7 +794,8 @@ Consequences:
    integration (`topology/replicated/`: `swim.rs` — foca Identity /
    hand-rolled Codec / Runtime + member projection; `seeds.rs` — seed
    list `host:port` with an injectable resolver, self-filter,
-   single-node fallback, retry-forever join + post-join re-discovery;
+   retry-forever join + post-join re-discovery (no single-node switch,
+   2026-12-28);
    `service.rs` — the gossip listener on § 6 frames, the dial pool, the
    digest exchange; `state.rs` — the lease replica with LWW merge,
    epoch floors, seq anti-revival, broadcast + digest anti-entropy),
@@ -1154,16 +1155,32 @@ case within the address-list model).
     member (projection shrinks to self-only), seed discovery **resumes**
     — the self-heal path for full isolation and full-cluster restart.
 - **Self in the list**: a node may list itself; entries that resolve to
-  the node's **own gossip advertise address** are removed from the list
-  at startup, and the removal is logged.
-- **Stub fallback (single-node)**: if the seed list is empty, or holds
-  only self after removal, the node runs the **Stub backend** semantics
-  (R-SNG-1: members = self, epoch-1 grants) — the substitution is
-  decided **once at startup, before discovery has ever started**. After
-  discovery has started (any non-self seed), the node **never** falls
-  back mid-session: an unreachable cluster means gossip singleton +
-  infinite retry, never a mid-run swap of lease semantics under a live
-  application.
+  the node's **own gossip address** are dropped per round (the answer
+  set is re-resolved, the list is not edited once at startup), and the
+  all-self case is logged. The filter is **exact IP:port equality**
+  plus one conservative fallback: a same-port match where **either side
+  is the unspecified address** (`0.0.0.0`/`::` bind, or a seed spelled
+  `0.0.0.0:port`). Loopback is **not** a same-host token (owner ruling
+  2026-12-28): a loopback bind must not swallow the peer A records of a
+  multi-address seed name, and every resolved address is an individual
+  candidate. A bind to the unspecified address is surfaced in the swarm
+  identity as the **fabric host with the gossip port** — the only
+  address peers can dial, and the value a headless-Service self record
+  can match exactly.
+- **No single-node mode switch**: an empty, self-only or unresolvable
+  answer set is **not** a terminal decision (supersedes the first
+  draft's "Stub fallback decided once at startup" — owner ruling
+  2026-12-28; the implementation always ran the replicated path, and
+  the loop always re-resolved). The join loop keeps polling — a
+  headless Service whose record set holds only self (or nothing) at
+  startup **may gain the peers' records later**, and a switch to
+  single-node semantics would preclude joining without a restart — and
+  the gossip listener stays open, so a peer that knows this node's
+  address can onboard it at any time (both directions converge). While
+  alone the projection is naturally self-only with epoch-1 grants (the
+  R-SNG-1 *behavior*, not a mode); after discovery has started the node
+  likewise never swaps lease semantics mid-session — a gossip singleton
+  is the only posture, from startup through isolation.
 - **Kubernetes headless Service — compatible (investigated 2026-12-26,
   k8s docs)**: the in-cluster seed is one flag,
   `--seed <svc>.<ns>.svc.cluster.local:7946`.
@@ -1183,12 +1200,13 @@ case within the address-list model).
     ID*) is absorbed by the retry-forever join loop.
   - **Self identification**: self appears in the record set once ready
     (or always, with `publishNotReadyAddresses`); the node compares each
-    resolved address against its own gossip **advertise** address
-    (`status.podIP` via the downward API + gossip port, DESIGN § 2) —
-    exact IP:port equality, no name parsing needed. The StatefulSet
-    per-pod names (`web-<n>.<svc>.<ns>.svc`, and `POD_NAME` is known
-    locally) are an alternative spelling the IP comparison already
-    covers.
+    resolved address against its own gossip address — exact IP:port
+    equality (plus the unspecified-bind fallback above), no name parsing
+    needed. The StatefulSet per-pod names (`web-<n>.<svc>.<ns>.svc`,
+    and `POD_NAME` is known locally) are an alternative spelling the IP
+    comparison already covers. A record set that starts self-only (the
+    first pod, before its peers are scheduled) keeps being re-resolved
+    until it grows — see "No single-node mode switch" above.
   - Residual caveat: with NAT/port-mapping (dev docker-compose bridged
     networking), a resolved self address may not textually equal the
     advertise address; the self-filter then simply doesn't fire and the
@@ -1215,7 +1233,7 @@ entries LWW-merge.
 | swim_indirect_probes | 3 (foca `num_indirect_probes`) |
 | swim_suspicion_timeout | 4 s (foca `suspect_to_down_after`); **this is the membership TTL** — `membership_ttl()` returns it, the poll loop's TTL display mirrors it |
 | anti_entropy_interval | 1 s (state digest round + peer-refresh tick that re-resolves seed names) |
-| seeds | list of `host:port`; empty/self-only at startup ⇒ single-node (§ 21.5) |
+| seeds | list of `host:port`; whole multi-A answer sets are candidates; empty/self-only ⇒ keep polling, discoverable — no single-node switch (§ 21.5) |
 | seed retry backoff | initial 500 ms, cap 30 s; retried forever while joining / re-joining |
 
 There is no `lease_ttl` in this struct — the replicated backend reuses
@@ -1252,9 +1270,13 @@ normal dependency pulled in by the feature).
 **[verified 2026-12-26]** Shipped suites, both always-running (no env
 gate), tokio `start_paused` with real loopback TCP:
 
-- `tests/replicated_store.rs` (14 tests): single-node seedless startup;
+- `tests/replicated_store.rs` (17 tests): single-node seedless startup;
   join via seed with view convergence; join retries until the seed
-  comes up (retry-forever, R-SED-2); self-only seed list ⇒ single-node;
+  comes up (retry-forever, R-SED-2); self-only seed list binds alone,
+  and the same node joins later once the seed answer set gains a
+  peer (no single-node switch) or is onboarded by a peer that knows its
+  address; a multi-A seed name announces every candidate (dead first,
+  live later — R-SED-1/5);
   `gossip_addr` = fabric address rejected; acquire/renew/release lineage
   single-node (epoch 1, release keeps the row); renew revives an
   expired-but-unstolen lease; placement gate refuses non-owner grants;

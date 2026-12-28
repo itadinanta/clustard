@@ -107,10 +107,12 @@ impl ReplicatedStore {
         let (swim_tx, swim_rx) = mpsc::channel::<SwimEvent>(256);
 
         // Bind the gossip listener first: the swarm identity carries
-        // the resolved address (`:0` case).
+        // the resolved address (`:0` case; an unspecified bind is
+        // surfaced as the fabric host — see `concrete_local`).
         let service = GossipService::bind(
             me,
             cfg.gossip_addr,
+            fabric,
             Duration::from_secs(5),
             swim_tx.clone(),
             Arc::clone(&replica),
@@ -168,9 +170,11 @@ impl ReplicatedStore {
     }
 
     /// Whether this node is a member of a running cluster (foca
-    /// `Active`): false while single-node/bootstrap, true once a peer
-    /// has acknowledged us. The Stub-fallback posture of § 21.5 is
-    /// "false ⇒ we may be alone"; nothing blocks serving meanwhile.
+    /// `Active`): false while alone/bootstrap, true once a peer has
+    /// acknowledged us. Being false is not a mode — the join loop keeps
+    /// polling and the gossip listener keeps serving (§ 21.5), so
+    /// late-appearing seeds and peer-initiated onboarding both still
+    /// converge.
     pub fn is_joined(&self) -> bool {
         self.shared.is_joined()
     }

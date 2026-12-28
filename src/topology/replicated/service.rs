@@ -107,11 +107,27 @@ pub(crate) struct GossipService {
     this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
+/// The address this node is **known by** on the gossip plane: an
+/// unspecified bind (`0.0.0.0` / `::` — the container posture) surfaces
+/// as the fabric host with the gossip port, because that is the only
+/// address peers can dial and the headless-Service self record can
+/// match exactly (R-SED-5). A concrete bind is returned unchanged.
+fn concrete_local(local: SocketAddr, fabric: SocketAddr) -> SocketAddr {
+    if local.ip().is_unspecified() && !fabric.ip().is_unspecified() {
+        SocketAddr::new(fabric.ip(), local.port())
+    } else {
+        local
+    }
+}
+
 impl GossipService {
-    /// Bind the gossip listener and spawn the accept loop.
+    /// Bind the gossip listener and spawn the accept loop. `fabric` is
+    /// this node's fabric advertise address — the host an unspecified
+    /// gossip bind is surfaced as in the swarm identity.
     pub(crate) async fn bind(
         me: &NodeIdentity,
         gossip_addr: SocketAddr,
+        fabric: SocketAddr,
         connect_timeout: Duration,
         swim: mpsc::Sender<SwimEvent>,
         replica: Arc<Mutex<LeaseReplica>>,
@@ -119,10 +135,11 @@ impl GossipService {
     ) -> Result<Arc<Self>> {
         let transport =
             Arc::new(TcpTransport::bind(&gossip_addr.to_string(), connect_timeout).await?);
-        let local: SocketAddr = transport
+        let bound: SocketAddr = transport
             .local_addr()?
             .parse()
             .map_err(|e| Error::Config(format!("gossip local address: {e}")))?;
+        let local = concrete_local(bound, fabric);
         let service = Arc::new(Self {
             transport,
             local,

@@ -236,10 +236,14 @@ impl Config {
 pub struct ReplicatedConfig {
     /// Explicit gossip peers (`host:port`), applied at startup only
     /// (R-SED-1). The port is the peer's **gossip** port (its own
-    /// `gossip_addr`), not the fabric port. DNS names are resolved at
-    /// startup. Entries equal to this node's own `gossip_addr` are
-    /// dropped; an empty (or self-only) list starts single-node and the
-    /// node is discoverable by others.
+    /// `gossip_addr`), not the fabric port. DNS names are re-resolved
+    /// at the join loop's pace while the node has not joined — a whole
+    /// multi-A answer set (headless Service) becomes one candidate per
+    /// resolved address. Entries that resolve to this node's own
+    /// gossip address are dropped; an empty, self-only or not-yet-
+    /// resolving answer is **not** a single-node mode switch: the loop
+    /// keeps polling (the A records may still be filling) and the
+    /// gossip listener stays open, so peers can onboard this node.
     pub seeds: Vec<String>,
     /// Bind address of the **second listener** carrying the gossip
     /// plane (§ 21.5): the SWIM envelopes and the lease digest exchange

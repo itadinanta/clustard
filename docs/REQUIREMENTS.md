@@ -5,7 +5,9 @@ owner's target-party model, allocation and activation clarifications;
 revised 2026-12-26 with the replicated-backend requirements — R-MEM-7..10,
 R-SED-1..5, R-LSE-7..8, R-TRN-8, R-TST-7, Q9; DESIGN § 21, clustard
 ADR-0001 **Accepted** 2026-12-26; same-day owner ruling narrowing the
-seed model — R-SED-1..3).
+seed model — R-SED-1..3; revised 2026-12-28 per owner ruling: no
+single-node mode switch (R-SED-3) and a strictly exact self-filter so
+multi-A seed answer sets are never over-filtered).
 Sources: the initial constraints and the clustering layer of `../../rnkr-rs`
 (`rnkr-cluster`, verified through Stage 2, 2026-12-17; parent decision
 ADR-0001 there). Requirements marked **[inherited]** are carried over from
@@ -169,14 +171,20 @@ narrowing the first draft):
   to self-only). Steady-state connectivity is SWIM's job, not the seed
   list's.
 - **R-SED-3 [new]** A node may list **itself** as a seed: entries that
-  resolve to the node's own gossip advertise address are removed from
-  the list at startup and the removal is **logged**. If the list is
-  empty, or holds only self after removal, the node runs the **Stub
-  backend** (single-node, R-SNG-1) — this substitution is decided **only
-  before discovery has started for the first time**. After discovery has
-  started, the node never reverts: an unreachable cluster means gossip
-  singleton with infinite retry, never a mid-session swap of lease
-  semantics.
+  resolve to the node's own gossip address are dropped each round and
+  the all-self case is **logged**. The filter is exact IP:port equality
+  plus a same-port match only when either side is the unspecified
+  address; loopback is not a same-host token, so a loopback bind never
+  swallows a peer's A record from a multi-address answer
+  (owner ruling 2026-12-28). There is **no single-node mode switch**
+  (supersedes the 2026-12-26 "stub fallback decided once at startup"
+  wording): an empty, self-only or unresolvable answer set keeps the
+  join loop re-resolving forever — the seed A records may not exist
+  yet — and the gossip listener stays open so peers can onboard this
+  node at any time. While alone, the projection is self-only with
+  epoch-1 grants (the R-SNG-1 *behavior*, not a mode). The node never
+  swaps lease semantics mid-session: a gossip singleton with infinite
+  retry is the only posture, from startup through isolation.
 - **R-SED-4 [new]** A joiner converges to the cluster's full lease
   table via the § 21.3 digest pull (catch-up), not only incremental
   broadcasts: after SWIM join, an anti-entropy round with any live peer
@@ -444,7 +452,7 @@ fabric advertise address):
 | `swim_indirect_probes` | 3 |
 | `swim_suspicion_timeout` | 4 s (= membership TTL) |
 | `anti_entropy_interval` | 1 s |
-| seeds | list of `host:port` gossip addresses; empty/self-only at startup ⇒ single-node (R-SED-3) |
+| seeds | list of `host:port` gossip addresses; whole multi-A answer sets are candidates; empty/self-only ⇒ keep polling, stays discoverable — no single-node switch (R-SED-3) |
 | seed retry backoff | initial 500 ms, cap 30 s; retried forever while joining / re-joining |
 
 No `lease re-broadcast` tunable (local writes broadcast immediately;
@@ -545,8 +553,9 @@ periodic spread is the anti-entropy round) and no gossip connect timeout
 - **Q9** Replicated backend (DESIGN § 21, clustard ADR-0001). Resolved
   2026-12-26: **(a) foca accepted** (owner, ADR committed); the seed
   model narrowed by owner ruling (R-SED-1..5 — explicit `host:port`
-  list, retry-forever join, self-removal, pre-discovery-only stub
-  fallback) and the headless-Service compatibility question **investigated
+  list, retry-forever join, self-removal; the pre-discovery-only stub
+  fallback was superseded 2026-12-28: no single-node switch, keep
+  polling) and the headless-Service compatibility question **investigated
   and confirmed** (R-SED-5) — so the `kube`-API seed source is dropped.
   Owner calls still open — the 2026-12-26 implementation shipped with
   the defaults below, each trivially flippable:
