@@ -5,8 +5,10 @@ edition = "2024"
 description = "Membership + rendezvous (HRW) placement + store-backed leases with a generic ask/tell binary message fabric"
 license = "Apache-2.0"
 repository = "https://github.com/itadinanta/clustard"
+documentation = "https://docs.rs/clustard"
 keywords = ["clustering", "membership", "rendezvous-hashing", "leases", "gossip"]
 categories = ["network-programming", "concurrency"]
+exclude = [".idea/", "AGENTS.md"]
 
 [features]
 default = ["postgres", "cassandra", "redis", "replicated", "test-util"]

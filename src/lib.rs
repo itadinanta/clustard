@@ -1,13 +1,84 @@
 //! clustard — membership + rendezvous (HRW) placement + store-backed
 //! leases, with a generic **ask/tell** binary message layer on top.
 //!
+//! Run your application as a shardable cluster of single-writer actors:
+//! every target id is placed deterministically on one live node,
+//! messages route to their owner, and liveness and ownership are decided
+//! by a coordination store (Postgres, Cassandra, Redis/Valkey, or an
+//! in-process test store) or by a SWIM gossip plane with no external
+//! service at all — no serde, no runtime framework.
+//!
+//! # Example
+//!
+//! A single-node cluster with no infrastructure: the stub store, the
+//! loopback carrier, and an echo actor. The same code joins a real
+//! cluster by swapping in a [`MembershipStore`] backend and a TCP
+//! transport ([`ClusterNodeBuilder`]).
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use clustard::{ClusterNode, Factory, MsgCtx, NodeIdentity, StubStore, Target, TargetId};
+//!
+//! /// One actor instance per live target: answer every ask with
+//! /// `pong:<payload>`.
+//! struct Echo;
+//!
+//! #[async_trait::async_trait]
+//! impl Target for Echo {
+//!     async fn tell(self: Arc<Self>, _ctx: MsgCtx, _payload: Vec<u8>) {}
+//!
+//!     async fn ask(
+//!         self: Arc<Self>,
+//!         _ctx: MsgCtx,
+//!         payload: Vec<u8>,
+//!     ) -> std::result::Result<Vec<u8>, Vec<u8>> {
+//!         Ok(format!("pong:{}", String::from_utf8_lossy(&payload)).into_bytes())
+//!     }
+//! }
+//!
+//! /// The create-or-refuse callback: accept every target placed here.
+//! struct EchoFactory;
+//!
+//! #[async_trait::async_trait]
+//! impl Factory for EchoFactory {
+//!     async fn activate(&self, _target: TargetId) -> Option<Arc<dyn Target>> {
+//!         Some(Arc::new(Echo))
+//!     }
+//! }
+//!
+//! #[tokio::main]
+//! async fn main() -> clustard::Result<()> {
+//!     let stub = Arc::new(StubStore::new("127.0.0.1:0"));
+//!     let node = ClusterNode::builder()
+//!         .identity(NodeIdentity::new("node-a"))
+//!         .stores(stub.clone(), stub)
+//!         .factory(Arc::new(EchoFactory))
+//!         .loopback_transport()
+//!         .start()
+//!         .await?;
+//!
+//!     let answer = node
+//!         .client()
+//!         .ask_anon(TargetId::new(b"leaderboard:eu".to_vec()), b"ping".to_vec())
+//!         .await?;
+//!     assert_eq!(answer, b"pong:ping");
+//!
+//!     node.shutdown().await;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Documentation
+//!
 //! Canonical record of semantics: [`docs/DESIGN.md`](../docs/DESIGN.md)
 //! and [`docs/REQUIREMENTS.md`](../docs/REQUIREMENTS.md) — they are the
 //! source of truth over the implementation. Stages 1–2 (DESIGN § 18)
 //! are implemented; the `benchmark` example
 //! (`cargo run --example benchmark -- ping`) runs the fabric end to end
 //! on one node, or an in-process N-node cluster over loopback TCP with
-//! `--backend memory|postgresql|cassandra|redis --nodes N`. Stage 3's
+//! `--backend memory|postgresql|cassandra|redis|replicated --nodes N`
+//! (see `docs/QuickStart.md`). Stage 3's
 //! backends implement both store traits against live databases:
 //! `PostgresStore` (feature `postgres`, DESIGN § 14), `CassandraStore`
 //! (feature `cassandra`, DESIGN § 19) and `RedisStore` (feature `redis`,

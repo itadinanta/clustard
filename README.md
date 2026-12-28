@@ -1,5 +1,9 @@
 # Clustard
 
+[![crates.io](https://img.shields.io/crates/v/clustard.svg)](https://crates.io/crates/clustard)
+[![docs.rs](https://img.shields.io/docsrs/clustard)](https://docs.rs/clustard)
+[![License](https://img.shields.io/crates/l/clustard.svg)](LICENSE)
+
 A Rust library for running an application as a shardable cluster of single-writer actors:
 every target id is deterministically placed on one live node, messages
 route to their owner, and liveness/ownership are decided by a
@@ -37,7 +41,7 @@ and tell.
 | [`docs/adr/`](docs/adr/) | Architecture decision records (e.g. the SWIM engine choice). |
 | [`docs/QuickStart.md`](docs/QuickStart.md) | Running the `benchmark` example end to end. |
 | [`examples/benchmark/SPECIFICATION.md`](examples/benchmark/SPECIFICATION.md) | The ping spike spec the fabric was validated against. |
-| rustdoc | `cargo doc --open` — API docs, starting at the crate root. |
+| rustdoc | [`https://docs.rs/clustard`](https://docs.rs/clustard) — API docs, starting at the crate root (`cargo doc --open` locally). |
 
 ## What you get
 
@@ -108,7 +112,7 @@ and tell.
 
 ```toml
 [dependencies]
-clustard = { git = "https://github.com/itadinanta/clustard" }
+clustard = "0.5.1"
 ```
 
 Default features: `postgres`, `cassandra`, `redis`, `replicated`,
