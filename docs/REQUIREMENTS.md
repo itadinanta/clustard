@@ -73,7 +73,7 @@ Not goals in v1 (each gets re-evaluation, § 15):
 | Term | Meaning |
 |---|---|
 | node | A process running the library, identified by `(name, boot_id)` |
-| boot id | UUIDv4 minted at process start, never persisted, equality-only |
+| boot id | UUIDv7 minted at process start, never persisted, equality-only (the parent's v4 switched 2026-12-26, DESIGN § 21.2) |
 | target id | An arbitrary binary blob; the unit of placement and addressing |
 | view | A node's snapshot of the live member set (polled, content-hashed) |
 | owner | The member that `argmax` rendezvous-hashing picks for a target id |
@@ -90,8 +90,9 @@ Not goals in v1 (each gets re-evaluation, § 15):
 
 - **R-ID-1 [inherited]** Every node has a stable **name** (placement input,
   restart-stable; on K8s the StatefulSet `POD_NAME`) and a **boot id**
-  (UUIDv4 minted at process start, never persisted, compared for equality
-  only). Every process start is a new *incarnation*.
+  (UUIDv7 minted at process start, never persisted, compared for equality
+  only; the parent's UUIDv4 switched with DESIGN § 21.2). Every process
+  start is a new *incarnation*.
 - **R-ID-2 [inherited]** Both identity inputs are injectable
   (config/env-supplied name, explicit boot id for tests/goldens).
 - **R-ID-3 [new]** A client is "initialized" by starting (or attaching to)

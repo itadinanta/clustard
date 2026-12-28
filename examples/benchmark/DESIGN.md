@@ -1,5 +1,12 @@
 # ping — spike design
 
+> **Historical record (2026-12-23 spike).** The harness has since grown
+> the `redis` and `replicated` backends (incl. cross-process `--name` /
+> `--seed` runs, `docs/QuickStart.md` § 3); the backend lists below name
+> the spike-era set, and several "not validated" gaps below are covered
+> by the later `tests/fabric_*`, `tests/memory_store.rs` and
+> `tests/replicated_store.rs` suites. Current flag surface: `--help`.
+
 How the spike (see `SPECIFICATION.md`) maps onto clustard's design, and
 what building it discovered. Canonical semantics stay in `docs/DESIGN.md`;
 deviations surfaced here are recorded there too where they change the

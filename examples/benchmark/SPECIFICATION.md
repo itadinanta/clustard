@@ -1,5 +1,11 @@
 # ping — spike specification
 
+> **Historical record (2026-12-23 spike).** The harness has since grown
+> the `redis` and `replicated` backends and the `--name` / `--seed`
+> cross-process flags (`docs/QuickStart.md`); this spec names the
+> spike-era set. Current flag surface: `cargo run --example benchmark --
+> ping --help`.
+
 A subcommand of the `benchmark` harness (`examples/benchmark`: `main.rs`
 holds the CLI root and tracing, `ping.rs` this spike, `cluster.rs` the
 shared backend/node-count harness) that exercises clustard's **ask/tell

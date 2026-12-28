@@ -3,8 +3,10 @@
 Canonical record of design decisions and verified semantics, in the style
 of rnkr-rs's `DESIGN.md`. Status markers: **[verified-in-rnkr]** = ported
 from rnkr-rs and already verified there (Stage 1–2, tests green
-2026-12-17); **[proposed]** = new in clustard, pending its own verification
-(spikes/tests). Read `docs/REQUIREMENTS.md` for the requirement ids (R-…).
+2026-12-17); **[verified-in-clustard]** / **[verified]** = verified by
+clustard's own suites (dated where verified); **[proposed]** = new in
+clustard, pending its own verification (spikes/tests). Read
+`docs/REQUIREMENTS.md` for the requirement ids (R-…).
 
 Parent decision: `../../rnkr-rs/docs/adr/0001-cluster-architecture.md`
 (Accepted, Q1–Q5 resolved). This library extracts D1 (DB membership), D2-c
@@ -20,7 +22,9 @@ live stream (the `Answer` body grammar — `from, target, status, payload`
 `Answer`, § 8 handshake, § 9.1 activation + per-target mailbox, § 11
 start/shutdown, § 12 validation (50/50 pings, 0 failures). Status stays
 **[proposed]** — single-node coverage only; multi-node churn, the TCP
-carrier and Postgres remain untested. Implementation deviations from the
+carrier and Postgres remain untested *(this boundary has since been
+retired: the Stage 2–5 suites recorded in § 18 cover the TCP carrier,
+multi-node churn and every backend)*. Implementation deviations from the
 text below (spike-local list in `examples/benchmark/DESIGN.md`):
 
 - § 13 gained `Error::Remote` (remote handler `Err` + diagnostic bytes)
@@ -75,10 +79,13 @@ R-TRN-6/7, Q8). rnkr-rs may later adopt clustard for `rnkr-cluster` (§ 16).
 
 **[verified-in-rnkr]** `NodeIdentity { name: String, boot_id: Uuid }`:
 the **name** is the placement token (HRW input, restart-stable, StatefulSet
-`POD_NAME`); the **boot id** is the incarnation token (UUIDv4 minted at
-process start, never persisted, equality-only). Every process start is a
+`POD_NAME`); the **boot id** is the incarnation token (minted at process
+start, never persisted, equality-only). Every process start is a
 new holder of everything, which is what closes the identity-reuse hole in
-leases (ADR-0001 D1 refinement). Ported verbatim.
+leases (ADR-0001 D1 refinement). Ported from rnkr-rs; boot-id minting
+switched **UUIDv4 → UUIDv7** crate-wide with the replicated backend
+(2026-12-26, § 21.2) so the greatest-boot projection tie-break is
+byte-comparable.
 
 **[proposed]** **The parties are target ids.** A node is a *host*: the set
 of targets it serves is exactly what its current view places on it (§ 4,
@@ -801,7 +808,7 @@ Consequences:
    epoch floors, seq anti-revival, broadcast + digest anti-entropy),
    reserved-target rejection in the transport (the two reserved ids
    ride the gossip service, not the fabric), and the always-running
-   suites `tests/replicated_store.rs` (14 tests) +
+   suites `tests/replicated_store.rs` (17 tests) +
    `tests/fabric_replicated.rs` (6 tests, drop-in proof). § 21.8 lists
    what shipped. Ships with a 0.x MINOR bump (0.4.0 → 0.5.0: new config
    surface, feature, reserved `b"\x00clustard:"` target namespace).
@@ -995,7 +1002,8 @@ performance property worth having, not a correctness one).
 
 **[verified 2026-12-26]** Implementation notes and deviations:
 
-- Boot ids are generated **UUIDv7** for this backend (v4 elsewhere):
+- Boot ids are generated **UUIDv7** — crate-wide since this change
+  (`NodeIdentity::new`; the v4 of the rnkr-rs port was switched here):
   the projection needs a deterministic "newest wins" tie-break, and a
   time-ordered UUID gives byte-comparable recency. One row per
   `node_id`: greatest `boot_id` among live identities wins, `Down`

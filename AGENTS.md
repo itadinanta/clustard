@@ -12,116 +12,52 @@ Q1–Q5 resolved).
 This file keeps **current state and constraints only**. Per-session history
 goes to the git log.
 
-## Status (as of 2026-12-27)
+## Status (as of 2026-12-28)
 
-- Single crate `clustard` v0.5.0, edition 2024, **one directory per
+- Single crate `clustard` v0.5.1, edition 2024, **one directory per
   module** (`core/`, `topology/`, `mapping/`, `serialization/`,
   `transport/`, `routing/`, `api/`), public API re-exported at the crate
-  root. Stages 1–2 (DESIGN § 18) are implemented and green (coordination
-  core + ask/tell fabric; `benchmark` example runs ping/roundrobin, by
-  default on one stub node over loopback, or as an in-process N-node
-  cluster over loopback TCP via `--backend
-  memory|postgresql|cassandra|redis|replicated --nodes N`). **Stage 3
-  landed 2026-12-24** (committed):
-  `PostgresStore` (feature `postgres`, default) implements
-  both store traits from the `query/queries.toml` catalog; live backend
-  suite `tests/postgres_store.rs` and three-node fabric suites
-  `tests/fabric_postgres.rs` (live PG, real TCP) /
-  `tests/fabric_single_node.rs` (stub + loopback) reproduce the example's
-  ping (named + ephemeral) and roundrobin behaviors as assertions,
-  env-gated `CLUSTARD_POSTGRES_TEST=1` (dev PG via env, default port
-  15432). **`CassandraStore` landed the same day** (feature `cassandra`,
-  default; DESIGN § 19): scylla driver, row TTL + LWT CAS + durable
-  `lease_epoch` table, catalog section `cassandra.cluster`; live suites
-  `tests/cassandra_store.rs` + `tests/fabric_cassandra.rs`, env-gated
-  `CLUSTARD_CASSANDRA_TEST=1` (default `127.0.0.1:9042`). Backend
-  catalog mechanics shared in `topology/catalog.rs`. **`MemoryStore`
-  landed 2026-12-25** (feature `test-util`, now in `default`; DESIGN
-  § 5): shared `Arc`-behind-Mutex tables on the **tokio clock**
-  (`start_paused` tests drive expiry deterministically; tokio dev
-  feature `test-util` enabled), per-handle advertise addresses via
-  `with_address`; always-running suites `tests/memory_store.rs` (the
-  Postgres store semantics ported, 11 tests) and
-  `tests/fabric_memory.rs` (three memory-backed nodes over loopback TCP:
-  ping/roundrobin ports **plus the churn cases** — crash reroute after
-  membership TTL via a test-local `Crashable` store handle, and
-  stale-view `Nack(NotOwner)` → view refresh → retry). **`RedisStore`
-  landed 2026-12-25** (feature `redis`, default; DESIGN § 20): redis-rs
-  (`ConnectionManager`), Lua CAS scripts + native `PX` expiry + `GETEX`
-  renew, keyspace = the numeric db in the URL (no key prefix), catalog
-  section `redis.cluster.statements`; live suites `tests/redis_store.rs`
-  + `tests/fabric_redis.rs`, env-gated `CLUSTARD_REDIS_TEST=1` (default
-  `127.0.0.1:6379`, dev container `clustard-valkey` with
-  `--databases 32`).
-  Quality gates (`test`, `clippy --all-targets`, `fmt --check`, rustdoc
-  `-D warnings`, both with and without default features) pass.
-- **2026-12-26: replicated-backend design landed (docs).** DESIGN § 21 +
-  REQUIREMENTS (R-MEM-7..10, R-SED-1..5,
-  R-LSE-7..8, R-TRN-8, R-TST-7, Q9) + this repo's own `docs/adr/` with
-  **clustard ADR-0001** (`0001-swim-engine-foca.md`: foca 2.x as SWIM
-  engine of an opt-in `ReplicatedStore`, feature `replicated`) —
-  **Accepted by the owner 2026-12-26, committed**; same-day owner
-  ruling narrowed the seed model (explicit `host:port` gossip
-  addresses, retry-forever join, self-removal, pre-discovery-only Stub
-  fallback, headless-Service compatibility verified — DESIGN § 21.5).
-  Same-day **naming ruling**: the backend/feature is **`replicated`**,
-  not "gossip" — "gossip" is the mechanism word only.
-  Open Q9 items: feature default, suspect-as-live, UDP carrier,
-  advisory-Exclusive confirmation. Unqualified "ADR-0001" elsewhere
-  still means the **parent** rnkr-rs ADR; the local one is always
-  "clustard ADR-0001".
-- **`ReplicatedStore` landed 2026-12-26** (feature `replicated`,
-  default; DESIGN § 21 now **[verified]**, uncommitted): foca 2.0 SWIM
-  state machine owned by one swim task (timers → tokio time,
-  `start_paused`-deterministic), hand-rolled foca `Codec` + lease-row/
-  digest wire codecs in `serialization/replicated.rs` (no serde), a
-  **second listener** on `gossip_addr` speaking § 6 frames + § 8 Hello
-  to the reserved targets `b"\x00clustard:swim"` (Tell) and
-  `\x00clustard:state` (digest Ask→Answer) — fabric rejects the
-  reserved prefix; lease replica with placement-gated grants, LWW merge
-  (epoch → tombstone → boot id) plus a per-row **seq issuance counter**
-  that guards same-holder re-delivery (foca cached-broadcast
-  re-forwarding would otherwise revive expired leases forever),
-  tombstone collapse to a Gone epoch floor, xxHash64 seed `CLST+1`
-  digest pull per random peer; seeds = explicit `host:port` with an
-  injectable resolver, self-filter, empty/self-only ⇒ single-node,
-  retry-forever join, re-discovery tick; graceful leave =
-  drain-and-ack (250 ms flush window after foca `leave_cluster`,
-  `leave()` awaits the ack, 2 s budget) — without the flush a process
-  exit killed the Down broadcast mid-write (~16-ping stale views at
-  peers). UUIDv7 boot ids (greatest-boot projection tie-break).
-  Always-running suites `tests/replicated_store.rs` (14) +
-  `tests/fabric_replicated.rs` (6, drop-in proof); `benchmark` gained
-  `--backend replicated`, `--seed host:port` (repeatable), `--name`
-  (cross-process runs; seeded nodes wait for join before pinging).
-  Version bumped **0.4.0 → 0.5.0** (new public surface: config,
-  feature, reserved target namespace; owner commits).
-- **2026-12-27: publication files landed (uncommitted, owner
-  commits).** `LICENSE` (canonical Apache-2.0 text from apache.org,
-  byte-identical except the appendix placeholder → "Copyright 2026
-  Nicola Orru" — user rulings: file named `LICENSE`, not `LICENSE.md`;
-  text never reflowed); `README.md` (end-user: capabilities, limitations,
-  docs map, dependency/feature table, provenance paragraph — mostly
-  implemented with the locally hosted Qwen3.8 model + OpenCode, directed
-  spec→design→implementation); `docs/QuickStart.md` (benchmark
-  walkthrough: stub, in-process N-node backends, cross-process replicated
-  swarm with `--name`/`--seed`/`--ephemeral`, roundrobin tell ring, source
-  pointers to `examples/benchmark/{cluster,ping,roundrobin}.rs`);
-  Cargo.toml crates.io metadata (`license = "Apache-2.0"`, description,
-  repository, keywords, categories). Dependency license scan over the
-  full normal+build tree (161 crates): all compatible with Apache-2.0
-  distribution — notable: **foca 2.0 (MPL-2.0**, file-level copyleft,
-  noted in README), xxhash-rust (BSL-1.0), Unicode-3.0 texts; no
-  GPL/LGPL present.
-- The design's two halves: Layer 1 (coordination core) is a **port** of
-  verified rnkr-rs code (Stage 1–2, its tests green 2026-12-17); Layer 2
-  (ask/tell fabric) is **proposed**, unverified until its tests exist —
-  DESIGN.md marks every section `[verified-in-rnkr]` vs `[proposed]`.
-- Open questions Q1–Q8 in REQUIREMENTS § 15 await owner answers
-  (fan-out mode, receiver forwarding, handshake strictness, non-member
-  clients, TLS timing, ephemeral move-out ergonomics, actix dependency
-  vs hand-rolled actor model, alternative transport carriers — raw
-  HTTP/WebSocket).
+  root. Quality gates (`test`, `clippy --all-targets`, `fmt --check`,
+  rustdoc `-D warnings`) green.
+- DESIGN § 18: Stages 1–3 and 5 are implemented; **Stage 4 is the open
+  one** — exclusive-ownership lease policy (`MsgCtx.epoch` is still
+  `None`), hardening, rnkr-rs adoption spike.
+- Coordination backends, each a type implementing both store traits:
+  `StubStore` (single-node, epoch-1 grants), `MemoryStore` (feature
+  `test-util`, shared in-process tables on the tokio clock),
+  `PostgresStore` / `CassandraStore` / `RedisStore` (live DBs,
+  server-side TTL + CAS/LWT), and `ReplicatedStore` (feature
+  `replicated`, DESIGN § 21 — no external store: foca SWIM gossip,
+  digest-pull anti-entropy, LWW lease replica; wire grammar in
+  `serialization/replicated.rs`, machinery in `topology/replicated/`).
+  The backend/feature is **`replicated`** — "gossip" is the mechanism
+  word only (owner naming ruling 2026-12-26).
+- Replicated seed model (R-SED-3, owner ruling **2026-12-28** supersedes
+  the original stub-fallback draft): explicit `host:port` seeds,
+  retry-forever join, exact self-filter (loopback is not a same-host
+  token), and **no single-node mode switch** — an empty/self-only/un-
+  resolvable answer set keeps re-resolving and the node stays
+  discoverable by peers.
+- Test suites: always-running `memory_store`, `replicated_store`,
+  `fabric_memory`, `fabric_replicated`, `fabric_single_node`,
+  `local_bypass`; env-gated live suites per DB backend (Conventions).
+  The ask/tell fabric (DESIGN Layer 2) is verified by these suites — the
+  old "proposed, unverified" caveat no longer applies to it.
+- `benchmark` example: ping (named + ephemeral ask) and roundrobin (tell
+  ring); default single stub node over the loopback carrier,
+  `--backend memory|postgresql|cassandra|redis|replicated --nodes N` for
+  an in-process cluster, `--name`/`--seed` for cross-process replicated
+  swarms (`docs/QuickStart.md`).
+- Publication files landed: `LICENSE` (canonical Apache-2.0 text — owner
+  rulings: named `LICENSE`, never reflowed), `README.md`,
+  `docs/QuickStart.md`, crates.io metadata. Full dependency tree scanned
+  for Apache-2.0 compatibility; the only note is **foca 2.0 (MPL-2.0**,
+  file-level copyleft), recorded in the README.
+- Open questions: Q1–Q8 in REQUIREMENTS § 15 (fan-out mode, receiver
+  forwarding, handshake strictness, non-member clients, TLS timing,
+  ephemeral move-out ergonomics, actix vs hand-rolled actors, alternative
+  carriers) plus Q9 items (b)–(e) (feature default, suspect-as-live, UDP
+  carrier, advisory-Exclusive confirmation).
 
 ## Settled decisions — do not re-litigate
 
@@ -129,15 +65,18 @@ Inherited from rnkr-rs ADR-0001 (all owner-resolved there):
 
 - Membership = **DB table + store-side TTL**, not gossip, not K8s-native.
   Liveness is time, not a version; all expiry math on the **store's
-  clock** — node clocks never enter the protocol.
+  clock** — node clocks never enter the protocol (the `replicated`
+  backend is an opt-in deviation, DESIGN § 21.1; store backends stay
+  the strict path).
 - View identity = locally computed **content hash** of the sorted live
   rows; **no stored generation** (TTL expiry changes the set without
   writes).
 - Identity tokens: **name** for placement (restart-stable, StatefulSet
-  `POD_NAME`), **boot id** (UUIDv4 per process start, never persisted,
-  equality-only) for incarnation, **lease epoch** (i64, CAS-bumped only on
-  holder change) as the only ordered token. Holder identity = the
-  `(name, boot_id)` pair.
+  `POD_NAME`), **boot id** (minted per process start, never persisted,
+  equality-only; **UUIDv7** since 2026-12-26 — the parent's v4 switched
+  so § 21's greatest-boot tie-break is byte-comparable) for incarnation,
+  **lease epoch** (i64, CAS-bumped only on holder change) as the only
+  ordered token. Holder identity = the `(name, boot_id)` pair.
 - Leases: **single-statement CAS acquire** (check-then-set races), batched
   renew (returned set = still held), release **expires and keeps the row**
   (epoch lineage stays monotonic; deletion would restart epochs at 1).
@@ -190,21 +129,21 @@ clarifications 2026-12-22, mechanics in DESIGN.md):
   raw HTTP (not REST) and WebSocket carriers, and later mTLS over TCP or
   an HTTPS-based carrier, are recorded options the design must not
   preclude — not v1 scope (owner note 2026-12-22; R-TRN-6/7, Q8).
+- `MsgCtx.epoch` carries the lease epoch for application-level fencing;
+  with the `replicated` backend exclusivity is **advisory** (placement-
+  gated grants, no fencing — § 21.1, pending Q9(e) confirmation).
 
 ## Milestones (execution stages, DESIGN § 18)
 
-1. Coordination core port: identity, target, view + golden vectors, store
-   traits, stub + memory stores, poll loop, config.
-2. Fabric: proto, transport, client ask/tell + ephemeral allocation,
-   factory/activation + per-target dispatch; 3-node in-process
-   integration suite on loopback TCP (MemoryStore).
-3. Postgres store + SQL catalog, live suite against compose PG 19;
-   Cassandra store (`cassandra.cluster` catalog), live suite against the
-   dev Cassandra 5 (both landed 2026-12-24).
+1. Coordination core port — **done**.
+2. Fabric (proto, transport, client, factory/activation, loopback suites)
+   — **done**.
+3. Postgres + Cassandra stores (2026-12-24) and Redis store (2026-12-25)
+   with live suites — **done**.
 4. Exclusive-ownership lease policy (`MsgCtx.epoch`), hardening, rnkr-rs
-   adoption spike.
+   adoption spike — **pending**.
 5. Replicated backend: foca SWIM + replicated lease table, feature
-   `replicated`, always-running suites (landed 2026-12-26).
+   `replicated`, always-running suites (2026-12-26) — **done**.
 
 ## Conventions (owner rules)
 
@@ -293,9 +232,10 @@ clarifications 2026-12-22, mechanics in DESIGN.md):
   the verified behavior being ported;
   `../rnkr-rs/docs/plans/2026-12-16-clustering-execution-plan.md` — the
   staged plan the parent followed (Stages 1–2 done there; Stage 3
-  Cassandra becomes clustard's problem, DESIGN § 16).
+  Cassandra became clustard's problem, DESIGN § 16).
 - `docs/adr/0001-swim-engine-foca.md` — clustard's own first ADR
   (Accepted 2026-12-26): SWIM engine selection for the § 21 replicated
-  backend.
+  backend. An unqualified "ADR-0001" elsewhere always means the **parent**
+  rnkr-rs ADR; the local one is always "clustard ADR-0001".
 - `../rnkr-rs/AGENTS.md` — the parent project's full handover (its
   leaderboard/engine/WAL content is deliberately absent here).
