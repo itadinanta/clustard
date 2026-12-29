@@ -26,9 +26,9 @@ use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::{
     api::Client,
-    core::{Config, Error, NodeIdentity, Result},
+    core::{Config, Error, NodeIdentity, Ownership, Result},
     mapping::{ClusterView, LeaseStore},
-    routing::{EphemeralTarget, Factory, Registry},
+    routing::{EphemeralTarget, Factory, LeaseGate, Registry},
     topology::MembershipStore,
     transport::{LoopbackTransport, PeerConn, PeerPool, Router, TcpTransport, Transport},
 };
@@ -150,7 +150,16 @@ impl ClusterNodeBuilder {
         let view = Arc::new(RwLock::new(ClusterView::new(members)));
 
         let (stop, stop_rx) = watch::channel(false);
-        let registry = Registry::new(factory, me.clone(), self.config);
+        // `Exclusive` wires the § 10 lease gate into the registry
+        // (placement re-check + pre-activation acquire, renewal,
+        // loss/move-out halt with release); `View` — the default — never
+        // touches the table. The gate shares the node's live view so the
+        // activation re-check and the move-out scan consult one source.
+        let gate = (self.config.ownership == Ownership::Exclusive).then(|| LeaseGate {
+            store: Arc::clone(&leases),
+            view: Arc::clone(&view),
+        });
+        let registry = Registry::new(factory, me.clone(), self.config, gate);
         let pool = PeerPool::new(Arc::clone(&transport));
         let client = Client::new(
             me.clone(),
@@ -322,9 +331,10 @@ impl ClusterNode {
 
 /// The poll loop (§ 11), owned by its task: cloned handles, stop signal.
 /// Per tick: heartbeat → members poll → [`apply_view`] on content-hash
-/// change. Lease renewal under `Ownership::Exclusive` is Stage 4 (the
-/// registry does not track held leases yet; under `View` — the default —
-/// nothing is held); recorded deviation, examples/benchmark DESIGN.
+/// change. Under `Ownership::Exclusive` a second, dedicated interval
+/// (§ 10, `lease_renew`) batch-renews the registry's held leases
+/// (lost → halt + release); under `View` that arm is inert and nothing
+/// is held.
 fn spawn_poll_loop(
     me: NodeIdentity,
     membership: Arc<dyn MembershipStore>,
@@ -337,6 +347,13 @@ fn spawn_poll_loop(
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(config.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The lease-renewal schedule rides the poll-loop task on its own
+        // interval (§ 10); unarmed (`View`) the arm never completes.
+        let mut renewal = (config.ownership == Ownership::Exclusive).then(|| {
+            let mut interval = tokio::time::interval(config.lease_renew);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval
+        });
         loop {
             // Stop flag at the TOP of the iteration, not only via the
             // wait (rnkr-rs hung-test lesson: a `changed()`-only loop
@@ -344,9 +361,16 @@ fn spawn_poll_loop(
             if *stop.borrow_and_update() {
                 break;
             }
+            let mut renewed = false;
             tokio::select! { biased;
                 _ = stop.wait_for(|stopping| *stopping) => break,
+                _ = renewal_tick(&mut renewal) => renewed = true,
                 _ = ticker.tick() => {}
+            }
+            // The renewal body runs after the select: the other arms'
+            // outputs (`watch::Ref`) are not `Send` across it.
+            if renewed {
+                registry.renew_held().await;
             }
             if let Err(err) = membership.heartbeat(&me, config.membership_ttl).await {
                 // Store flakiness must not drop the placement basis:
@@ -368,6 +392,18 @@ fn spawn_poll_loop(
         }
         tracing::debug!("poll loop stopped");
     })
+}
+
+/// Tick the lease-renewal interval: parks forever (`pending`) when the
+/// schedule is unarmed (`View`), so the select arm simply never
+/// completes and the arm's body never runs.
+async fn renewal_tick(renewal: &mut Option<tokio::time::Interval>) {
+    match renewal {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// Swap the view and react (rnkr `apply_view` analogue): registry
@@ -435,6 +471,11 @@ async fn apply_view(
     // so handlers racing on the old view cannot re-register.
     registry.apply_view(&new_view).await;
     *view.write().await = new_view;
+    // The leased move-out pass (§ 10) runs **after** the swap: every
+    // gate re-check from here on reads the new view, so a lease this
+    // pass releases can never be silently re-acquired by a delivery
+    // that pre-flighted under the old one.
+    registry.move_out_leased().await;
     // Drop conns to nodes no longer in the view (R-MEM-6); their traffic
     // is gone, redial happens lazily if a row reappears.
     for name in departed {

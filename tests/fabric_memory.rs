@@ -29,12 +29,13 @@ use std::{
 use async_trait::async_trait;
 use clustard::{
     ClusterNode, ClusterView, Config, Epoch, Error, Factory, LeaseStore, Member, MembershipStore,
-    MemoryStore, NodeIdentity, TargetId,
+    MemoryStore, NodeIdentity, Ownership, Result, TargetId,
 };
 use common::{
-    PING_BYTES, PONG_BYTES, PingFactory, PingStats, RingFactory, RingRun, build_node_with_config,
-    ephemeral_pinger, host_of, kick, named_pinger, ping_target, pinger_target, reserve_port,
-    roundrobin_target, run_pinger, test_config, wait_for_cluster,
+    EpochFactory, PING_BYTES, PONG_BYTES, PingFactory, PingStats, RingFactory, RingRun,
+    build_node_with_config, ephemeral_pinger, epoch_target, host_of, kick, named_pinger,
+    ping_target, pinger_target, reserve_port, roundrobin_target, run_pinger, test_config,
+    wait_for_cluster,
 };
 
 const NODE_NAMES: [&str; 3] = ["node-1", "node-2", "node-3"];
@@ -585,4 +586,235 @@ async fn stale_view_nack_then_retry() {
     expect_pong(&survivor, &target).await;
 
     fabric.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// exclusive-lease gate (§ 10) — memory backend
+// ---------------------------------------------------------------------------
+
+/// Config for § 10 scenarios: short lease TTL/renew so handoffs and
+/// expiry land well inside the test budget.
+fn exclusive_config() -> Config {
+    Config {
+        ownership: Ownership::Exclusive,
+        lease_ttl: Duration::from_millis(1_000),
+        lease_renew: Duration::from_millis(150),
+        ..test_config()
+    }
+}
+
+/// Partitioned **membership** tables over one shared **lease** table:
+/// two nodes that cannot see each other compete for one target — the
+/// lease row is the arbiter a partitioned view cannot overrule (§ 10).
+struct SplitStore {
+    members: MemoryStore,
+    leases: Arc<MemoryStore>,
+}
+
+impl SplitStore {
+    fn new(leases: &Arc<MemoryStore>, address: &str) -> Self {
+        Self {
+            members: MemoryStore::new().with_address(address),
+            leases: Arc::clone(leases),
+        }
+    }
+}
+
+#[async_trait]
+impl MembershipStore for SplitStore {
+    async fn heartbeat(&self, me: &NodeIdentity, ttl: Duration) -> Result<()> {
+        self.members.heartbeat(me, ttl).await
+    }
+
+    async fn members(&self) -> Result<Vec<Member>> {
+        self.members.members().await
+    }
+
+    async fn leave(&self, me: &NodeIdentity) -> Result<()> {
+        self.members.leave(me).await
+    }
+}
+
+#[async_trait]
+impl LeaseStore for SplitStore {
+    async fn try_acquire(
+        &self,
+        target: &TargetId,
+        me: &NodeIdentity,
+        ttl: Duration,
+    ) -> Result<Option<Epoch>> {
+        self.leases.try_acquire(target, me, ttl).await
+    }
+
+    async fn renew(
+        &self,
+        me: &NodeIdentity,
+        targets: &[TargetId],
+        ttl: Duration,
+    ) -> Result<Vec<TargetId>> {
+        self.leases.renew(me, targets, ttl).await
+    }
+
+    async fn release(&self, target: &TargetId, me: &NodeIdentity) -> Result<()> {
+        self.leases.release(target, me).await
+    }
+
+    async fn release_all(&self, me: &NodeIdentity) -> Result<()> {
+        self.leases.release_all(me).await
+    }
+}
+
+/// Split-brain exclusivity (§ 10): membership-partitioned nodes each see
+/// only themselves, so both "own" every id — but they share one lease
+/// table. The first holder serves at epoch 1; the same id activating on
+/// the second node is a terminal `NotAccepted` while the live row
+/// stands, and the refusal is per-target. A graceful exit (`release_all`
+/// expiring the kept row) hands the survivor the target on the spot at
+/// the bumped epoch.
+#[tokio::test]
+async fn exclusive_lease_refuses_a_second_live_holder() {
+    let leases = Arc::new(MemoryStore::new());
+    let addr_a = format!("127.0.0.1:{}", reserve_port().await);
+    let addr_b = format!("127.0.0.1:{}", reserve_port().await);
+    let a = build_node_with_config(
+        Arc::new(SplitStore::new(&leases, &addr_a)),
+        "split-a",
+        addr_a,
+        Arc::new(EpochFactory),
+        exclusive_config(),
+    )
+    .await;
+    let b = build_node_with_config(
+        Arc::new(SplitStore::new(&leases, &addr_b)),
+        "split-b",
+        addr_b,
+        Arc::new(EpochFactory),
+        exclusive_config(),
+    )
+    .await;
+    // Each handle sees its own row only: both views are size one.
+    wait_for_cluster(&[Arc::clone(&a), Arc::clone(&b)], 1, Duration::from_secs(5)).await;
+
+    let t = epoch_target("solo");
+    let answer = a
+        .client()
+        .ask_anon(t.clone(), Vec::new())
+        .await
+        .expect("A activates the target at epoch 1");
+    assert_eq!(answer.last(), Some(&1));
+
+    // B's own view places the id on B; the shared lease row refuses
+    // activation — terminal, non-retryable (§ 12).
+    let err = b
+        .client()
+        .ask_anon(t.clone(), Vec::new())
+        .await
+        .expect_err("the live foreign holder refuses B");
+    assert!(matches!(err, Error::NotAccepted), "{err:?}");
+
+    // The refusal is per-target: B serves other ids normally.
+    let other = b
+        .client()
+        .ask_anon(epoch_target("other"), Vec::new())
+        .await
+        .expect("B owns the remaining ids");
+    assert_eq!(other.last(), Some(&1));
+
+    // A exits gracefully: `release_all` expires the kept row, so B
+    // takes over without waiting for the TTL (retry covers the
+    // shutdown's own teardown race).
+    a.shutdown().await;
+    let takeover = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match b.client().ask_anon(t.clone(), Vec::new()).await {
+                Ok(answer) if answer.last() == Some(&2) => return answer,
+                Ok(_) | Err(Error::NotAccepted) => {}
+                Err(err) => panic!("takeover failed: {err}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("B takes the target over after A's release_all");
+    assert_eq!(takeover.last(), Some(&2), "the takeover bumps the epoch");
+
+    b.shutdown().await;
+}
+
+/// Grow-view move-out (§ 10, § 11 "unload-and-release"): A alone holds
+/// ids; B joins the shared table and the HRW subset property places the
+/// chosen id on B. A's move-out pass halts the mailbox and **releases
+/// the lease without waiting for the TTL**, B takes over at the bumped
+/// epoch, and A's client reroutes.
+#[tokio::test]
+async fn grow_view_move_out_releases_the_lease() {
+    let store = MemoryStore::new();
+    let addr_a = format!("127.0.0.1:{}", reserve_port().await);
+    let addr_b = format!("127.0.0.1:{}", reserve_port().await);
+
+    // Precompute an HRW target the {a, b} view places on B — the names
+    // are fixed, so the scores are deterministic across runs.
+    let grown = ClusterView::new(vec![
+        Member::of(&NodeIdentity::new("node-a"), "127.0.0.1:1"),
+        Member::of(&NodeIdentity::new("node-b"), "127.0.0.1:2"),
+    ]);
+    let t = (0..)
+        .map(|i| epoch_target(&format!("move-{i}")))
+        .find(|id| grown.owner(id).is_some_and(|m| m.node_id == "node-b"))
+        .expect("an HRW target placed on B");
+
+    let a = build_node_with_config(
+        Arc::new(store.with_address(&addr_a)),
+        "node-a",
+        addr_a,
+        Arc::new(EpochFactory),
+        exclusive_config(),
+    )
+    .await;
+    let answer = a
+        .client()
+        .ask_anon(t.clone(), Vec::new())
+        .await
+        .expect("A owns every id while alone");
+    assert_eq!(answer.last(), Some(&1));
+
+    // B joins the shared table; both views grow to two.
+    let b = build_node_with_config(
+        Arc::new(store.with_address(&addr_b)),
+        "node-b",
+        addr_b,
+        Arc::new(EpochFactory),
+        exclusive_config(),
+    )
+    .await;
+    wait_for_cluster(&[Arc::clone(&a), Arc::clone(&b)], 2, Duration::from_secs(5)).await;
+
+    // Once A's move-out pass has run, A's ask reroutes to B and answers
+    // at epoch 2. While A's poll still holds the stale {a} view the ask
+    // answers locally at epoch 1; in the swap-to-release window it may
+    // draw a retryable refusal — poll until the takeover.
+    let answer = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(answer) = a.client().ask_anon(t.clone(), Vec::new()).await
+                && answer.last() == Some(&2)
+            {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the moved target answers at epoch 2 after A's release");
+    assert_eq!(answer.last(), Some(&2));
+
+    // B is the holder now: a direct ask answers at the same epoch.
+    let direct = b
+        .client()
+        .ask_anon(t.clone(), Vec::new())
+        .await
+        .expect("B serves the moved target");
+    assert_eq!(direct.last(), Some(&2));
+
+    b.shutdown().await;
+    a.shutdown().await;
 }

@@ -487,6 +487,46 @@ pub async fn kick(node: &Arc<ClusterNode>, run: &RingRun) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// exclusive-lease scenarios (DESIGN § 10)
+// ---------------------------------------------------------------------------
+
+/// Id prefix of the epoch-probe targets.
+pub const EPOCH_PREFIX: &str = "epoch-";
+
+/// Epoch-probe target `epoch-{name}`: its ask answer is the payload plus
+/// one **marker byte** — the `MsgCtx::epoch` the delivering activation
+/// granted (`0` = no lease epoch, § 10).
+pub fn epoch_target(name: &str) -> TargetId {
+    TargetId::new(format!("{EPOCH_PREFIX}{name}").into_bytes())
+}
+
+/// Create-or-refuse factory for the [`epoch_target`] shape only; every
+/// other id is refused (§ 3.1 framing discipline).
+pub struct EpochFactory;
+
+#[async_trait::async_trait]
+impl Factory for EpochFactory {
+    async fn activate(&self, target: TargetId) -> Option<Arc<dyn Target>> {
+        std::str::from_utf8(target.as_bytes())
+            .ok()?
+            .starts_with(EPOCH_PREFIX)
+            .then(|| Arc::new(EpochTarget) as Arc<dyn Target>)
+    }
+}
+
+struct EpochTarget;
+
+#[async_trait::async_trait]
+impl Target for EpochTarget {
+    async fn tell(self: Arc<Self>, _ctx: MsgCtx, _payload: Vec<u8>) {}
+
+    async fn ask(self: Arc<Self>, ctx: MsgCtx, mut payload: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
+        payload.push(ctx.epoch.map(|epoch| epoch as u8).unwrap_or(0));
+        Ok(payload)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // live Postgres helpers (backend store suite + three-node fabric suite;
 // both skip — pass — unless `CLUSTARD_POSTGRES_TEST=1`)
 // ---------------------------------------------------------------------------

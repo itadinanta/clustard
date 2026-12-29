@@ -13,9 +13,11 @@ pub enum Ownership {
     #[default]
     View,
     /// Acquire the target's lease before accepting its first message;
-    /// accept only while held; renewal rides the poll loop; on loss
-    /// halt + unload (§ 9.1, § 10). The granted `Epoch` surfaces as
-    /// `MsgCtx::epoch` — rnkr-rs's WAL fencing, generalized.
+    /// accept only while held; renewal runs on a dedicated interval in
+    /// the poll-loop task; on loss, on move-out under a view change, or
+    /// on a handler panic halt + unload and release (§ 9.1, § 10). The
+    /// granted `Epoch` surfaces as `MsgCtx::epoch` — rnkr-rs's WAL
+    /// fencing, generalized.
     ///
     /// Ephemeral targets are **excluded** from the lease path (R-PLC-10):
     /// they are never written to the lease table.
@@ -51,8 +53,8 @@ pub struct Config {
     pub membership_ttl: Duration,
     /// Store-side lease TTL.
     pub lease_ttl: Duration,
-    /// Lease renewal interval (≤ lease TTL; fires on its own schedule
-    /// riding the poll tick).
+    /// Lease renewal interval (≤ lease TTL; a dedicated interval in the
+    /// poll-loop task, `Ownership::Exclusive` only).
     pub lease_renew: Duration,
 
     // — transport / delivery —

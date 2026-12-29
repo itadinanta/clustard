@@ -17,11 +17,11 @@ mod common;
 
 use std::{sync::Arc, time::Duration};
 
-use clustard::{ClusterNode, Factory};
+use clustard::{ClusterNode, Config, Error, Factory, LeaseStore, NodeIdentity, Ownership};
 use common::{
-    PingFactory, PingStats, RingFactory, RingRun, build_node, ephemeral_pinger, host_of, kick,
-    named_pinger, pg, ping_target, pinger_target, reserve_port, roundrobin_target, run_pinger,
-    wait_for_cluster,
+    EpochFactory, PingFactory, PingStats, RingFactory, RingRun, build_node, build_node_with_config,
+    ephemeral_pinger, epoch_target, host_of, kick, named_pinger, pg, ping_target, pinger_target,
+    reserve_port, roundrobin_target, run_pinger, test_config, wait_for_cluster,
 };
 
 const NODE_NAMES: [&str; 3] = ["node-1", "node-2", "node-3"];
@@ -221,5 +221,99 @@ async fn all_scenario_ids_are_placed() {
     for node in &nodes {
         node.shutdown().await;
     }
+    pg::drop_schema(&dsn, &schema).await;
+}
+
+/// § 10 parity on the live Postgres backend: the CAS row, the stamped
+/// `MsgCtx.epoch`, the renewal schedule and the epoch lineage
+/// (1 → 2 → 3 through a raw acquire, a graceful `release_all` and a
+/// takeover) behave exactly as the memory suite asserts. A raw probe
+/// handle stands in for a foreign incarnation: its acquire of the held
+/// row must return `None` (the live-holder guard), and after A's
+/// expired-but-kept release it must take the row at the bumped epoch.
+#[tokio::test]
+async fn exclusive_lease_epoch_lineage() {
+    let Some(dsn) = pg::test_dsn() else { return };
+    let schema = pg::fresh_schema();
+    let config = Config {
+        ownership: Ownership::Exclusive,
+        lease_ttl: Duration::from_millis(2_000),
+        lease_renew: Duration::from_millis(300),
+        ..test_config()
+    };
+
+    let port_a = reserve_port().await;
+    let addr_a = format!("127.0.0.1:{port_a}");
+    let store_a = Arc::new(pg::connect_store(&dsn, &schema, &addr_a).await);
+    let a = build_node_with_config(store_a, "pg-a", addr_a, Arc::new(EpochFactory), config).await;
+    let port_b = reserve_port().await;
+    let addr_b = format!("127.0.0.1:{port_b}");
+    let store_b = Arc::new(pg::connect_store(&dsn, &schema, &addr_b).await);
+    let b = build_node_with_config(store_b, "pg-b", addr_b, Arc::new(EpochFactory), config).await;
+    wait_for_cluster(
+        &[Arc::clone(&a), Arc::clone(&b)],
+        2,
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let t = epoch_target("solo");
+    let answer = a
+        .client()
+        .ask_anon(t.clone(), Vec::new())
+        .await
+        .expect("A activates its placed target");
+    assert_eq!(answer.last(), Some(&1), "the CAS grant is epoch 1");
+
+    // Live-holder guard on the real store: a foreign incarnation's
+    // conditional acquire of the held row returns `None`.
+    let probe = pg::connect_store(&dsn, &schema, "127.0.0.1:1").await;
+    let probe_id = NodeIdentity::new("probe");
+    let held = probe
+        .try_acquire(&t, &probe_id, Duration::from_secs(5))
+        .await
+        .expect("probe acquire");
+    assert_eq!(held, None, "A's live row refuses the probe");
+
+    // Renewal parity: past one full TTL the poll loop's renewals have
+    // kept both the row and epoch 1 — the target never halted.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let answer = a
+        .client()
+        .ask_anon(t.clone(), Vec::new())
+        .await
+        .expect("renewals kept A's epoch-1 mailbox");
+    assert_eq!(answer.last(), Some(&1));
+
+    // Graceful exit: `release_all` expires the row and keeps the epoch
+    // lineage, so the probe takes over on the spot at epoch 2.
+    a.shutdown().await;
+    let taken = probe
+        .try_acquire(&t, &probe_id, Duration::from_secs(30))
+        .await
+        .expect("probe takeover");
+    assert_eq!(taken, Some(2), "the kept row bumps on holder change");
+    probe.release(&t, &probe_id).await.expect("probe release");
+
+    // B learns A's leave, owns every id and re-activates the target at
+    // epoch 3 (its pre-flight routes locally once the view is alone).
+    let answer = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match b.client().ask_anon(t.clone(), Vec::new()).await {
+                Ok(answer) if answer.last() == Some(&3) => return answer,
+                // Stale-view attempts answer `Timeout` while the old
+                // owner's dead address is retried; later ones may still
+                // draw `NotAccepted` before A's row expires.
+                Ok(_) | Err(Error::Timeout) | Err(Error::NotAccepted) => {}
+                Err(err) => panic!("takeover failed: {err}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("B re-activates the lineage at epoch 3");
+    assert_eq!(answer.last(), Some(&3));
+
+    b.shutdown().await;
     pg::drop_schema(&dsn, &schema).await;
 }

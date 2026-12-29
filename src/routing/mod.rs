@@ -6,5 +6,5 @@
 
 mod registry;
 
-pub(crate) use registry::{Envelope, Registry};
+pub(crate) use registry::{Envelope, LeaseGate, Registry};
 pub use registry::{EphemeralTarget, Factory, MsgCtx, Target};

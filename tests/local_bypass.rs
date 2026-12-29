@@ -2,14 +2,19 @@
 //! identically whether the envelope goes straight to the local registry
 //! (default) or over the node's own peer connection — ask round-trip,
 //! tell ack, terminal refusal — and the bypass's retryable `Busy` path
-//! (mailbox saturation) must self-heal into success.
+//! (mailbox saturation) must self-heal into success. Also the § 10
+//! epoch stamping on the single-node stub: `Exclusive` grants and stamps
+//! `MsgCtx.epoch` on either carrier, `View` leaves it `None`.
 
 use std::{sync::Arc, time::Duration};
 
 use clustard::{
     ClusterNode, Config, Error, Factory, LeaseStore, MembershipStore, MsgCtx, NodeIdentity,
-    StubStore, Target, TargetId,
+    Ownership, StubStore, Target, TargetId,
 };
+use common::{EpochFactory, epoch_target};
+
+mod common;
 
 /// The ask payload/answer and tell body shared by the tests.
 const MSG: &[u8] = b"msg";
@@ -61,7 +66,7 @@ impl Factory for EchoFactory {
     }
 }
 
-async fn start(config: Config, factory: EchoFactory) -> Arc<ClusterNode> {
+async fn start(config: Config, factory: Arc<dyn Factory>) -> Arc<ClusterNode> {
     let store = Arc::new(StubStore::new("test"));
     let membership: Arc<dyn MembershipStore> = store.clone();
     let leases: Arc<dyn LeaseStore> = store;
@@ -69,7 +74,7 @@ async fn start(config: Config, factory: EchoFactory) -> Arc<ClusterNode> {
         .identity(NodeIdentity::new("test-node"))
         .advertise_addr("test")
         .stores(membership, leases)
-        .factory(Arc::new(factory))
+        .factory(factory)
         .loopback_transport()
         .config(config)
         .start()
@@ -94,10 +99,10 @@ async fn ask_round_trip_both_modes() {
                 local_bypass: bypass,
                 ..Config::default()
             },
-            EchoFactory {
+            Arc::new(EchoFactory {
                 refuse: false,
                 gate: None,
-            },
+            }),
         )
         .await;
         let reply = node
@@ -129,10 +134,10 @@ async fn refusal_is_terminal_both_modes() {
                 local_bypass: bypass,
                 ..Config::default()
             },
-            EchoFactory {
+            Arc::new(EchoFactory {
                 refuse: true,
                 gate: None,
-            },
+            }),
         )
         .await;
         let err = node
@@ -165,10 +170,10 @@ async fn busy_retries_into_success_under_bypass() {
             local_bypass: true,
             ..Config::default()
         },
-        EchoFactory {
+        Arc::new(EchoFactory {
             refuse: false,
             gate: Some(Arc::clone(&gate)),
-        },
+        }),
     )
     .await;
     let client = node.client();
@@ -193,4 +198,59 @@ async fn busy_retries_into_success_under_bypass() {
         assert_eq!(outcome.len(), 1);
     }
     node.shutdown().await;
+}
+
+/// § 10 on the single-node stub: `Ownership::Exclusive` acquires the
+/// stub's epoch-1 grant and the owner stamps it into `MsgCtx.epoch` on
+/// every delivery; the default `View` policy never touches the lease
+/// table and the handler sees no epoch (marker `0`). Both markers hold
+/// on either carrier (bypass and self-conn).
+#[tokio::test]
+async fn exclusive_stamps_the_stub_epoch_both_modes() {
+    for bypass in [true, false] {
+        let exclusive = start(
+            Config {
+                ownership: Ownership::Exclusive,
+                ask_timeout: Duration::from_secs(2),
+                activation_timeout: Duration::from_secs(1),
+                local_bypass: bypass,
+                ..Config::default()
+            },
+            Arc::new(EpochFactory),
+        )
+        .await;
+        let answer = exclusive
+            .client()
+            .ask_anon(epoch_target("solo"), Vec::new())
+            .await
+            .unwrap_or_else(|err| panic!("exclusive ask failed (bypass={bypass}): {err}"));
+        assert_eq!(
+            answer.last(),
+            Some(&1),
+            "the stub grant is stamped as epoch 1 (bypass={bypass})"
+        );
+        exclusive.shutdown().await;
+
+        let view = start(
+            Config {
+                ask_timeout: Duration::from_secs(2),
+                activation_timeout: Duration::from_secs(1),
+                local_bypass: bypass,
+                ..Config::default()
+            },
+            Arc::new(EpochFactory),
+        )
+        .await;
+        let answer = view
+            .client()
+            .ask_anon(epoch_target("solo"), Vec::new())
+            .await
+            .unwrap_or_else(|err| panic!("view ask failed (bypass={bypass}): {err}"));
+        assert_eq!(
+            answer.last(),
+            Some(&0),
+            "`View` mode stamps no epoch (bypass={bypass})"
+        );
+        view.shutdown().await;
+    }
 }

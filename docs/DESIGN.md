@@ -43,9 +43,6 @@ text below (spike-local list in `examples/benchmark/DESIGN.md`):
 - § 9.1: single-flight activation is coarse — one gate per node sized by
   `max_concurrent_activations`, not per target id; per-target flights are
   a later refinement.
-- § 10: lease acquire/renew is not wired into the poll loop (`Ownership::
-  Exclusive` + `MsgCtx.epoch` land in Stage 4; the default `View` policy
-  holds no leases).
 - § 8/§ 11: transport choice is a builder knob (`loopback_transport()`);
   the default is TCP (`TcpTransport::bind(addr, connect_timeout)`).
 
@@ -304,7 +301,13 @@ its clients are external; here the sender *is* the library and can retry.
    (`Placement` error class), caller-visible.
 2. Ensure the peer connection (dial lazily with connect timeout); encode
    frame; write to the peer's bounded outbound queue (R-MSG-8 backpressure
-   on our side too).
+   on our side too). The ensure-and-write step rides the **remaining send
+   budget** and the dial-side `Hello` read is bounded by
+   `connect_timeout` [verified 2026-12-29]: a stale membership row can
+   point at a process that still accepts TCP on the old port but never
+   handshakes (graceful shutdown keeps the listener bound until the node
+   handle drops), so an unbounded handshake would freeze the send past
+   its deadline instead of surfacing a retryable failure.
 3. Tell: await `Ack`; Ask: await `Answer` **or** a connection-local
    `Nack`. On `Nack(NotOwner)`/`Nack(Busy)`/timeout/connect-failure:
    refresh the view (await the next poll or force one), recompute the
@@ -486,19 +489,43 @@ proven. Wire protocol and placement are independent of this choice.
 ## 10. Leases and exclusive ownership
 
 **[verified-in-rnkr]** The lease store mechanics (§ 5).
-**[proposed]** Policy knob on the node/handler
-(REQ R-LSE-6):
+**[verified 2026-12-29]** Policy knob on the node/handler (REQ R-LSE-6),
+wired into the registry and poll loop (Stage 4, G1; `Exclusive` is
+store-agnostic — with the `replicated` backend the same flow runs against
+the lease replica and exclusivity stays **advisory**, § 21.1 / Q9(e)):
 
 - `Ownership::View` (default): accept every target the view places here.
-  At-least-once, split-view duplicates possible.
-- `Ownership::Exclusive`: before accepting the first message for a target,
-  acquire its lease; accept only while held; renewal rides the poll loop
-  (batched, like rnkr-rs); on loss **halt + unload** (registry entry
-  removed, § 9.1; subsequent messages re-activate through the lease gate
-  and `Nack(NotAccepted)` while it is not held) until re-acquired. The
-  granted `Epoch` is surfaced to the target (`MsgCtx.epoch`) so apps can
-  stamp their own durable state — this is exactly rnkr-rs's WAL fencing,
-  generalized.
+  At-least-once, split-view duplicates possible. The lease table is
+  never touched and `MsgCtx.epoch` stays `None`.
+- `Ownership::Exclusive`: a **pre-activation lease gate** — before a
+  target's mailbox exists, under the registry's `live` lock: re-check
+  placement against the node's current view (a delivery that
+  pre-flighted on a stale view is refused here, so a move-out release
+  can never be silently re-acquired), then acquire-or-renew with the
+  one conditional write (§ 5). Accept only while held. Not held — a
+  live foreign incarnation — → `Nack(NotAccepted)`, terminal (§ 12);
+  a store failure or one exceeding the activation budget →
+  `Nack(Busy)`, retryable: a flaky coordination backend never freezes
+  the registry.
+- **Renewal rides a dedicated `lease_renew` interval arm** of the poll
+  loop (batched, like rnkr-rs), not the membership tick; under `View`
+  the arm is inert. Rows the store no longer matches are **lost**:
+  halt + release.
+- On loss **halt + unload** (registry entry removed, § 9.1; subsequent
+  messages re-activate through the lease gate and `Nack(NotAccepted)`
+  while it is not held) until re-acquired.
+- **Release rides halt** — panic, lease loss and move-out share the one
+  release site. The store's `(node_id, boot_id)` holder guard makes
+  releasing a stolen row a provable no-op, and releasing our own row
+  expires it while the epoch lineage stays monotonic (§ 5).
+- **Move-out ordering** (§ 11): on a view change the ephemeral scan
+  runs, the node swaps the view, then the leased pass halts + releases
+  every epoch-granted mailbox the new view no longer places here —
+  scan + halt under a single `live` guard, atomic against the dispatch
+  gate — so the new owner's acquire must not wait for our TTL.
+- The granted `Epoch` is stamped into `MsgCtx.epoch` by the **owner** on
+  every delivery so apps can stamp their own durable state — this is
+  exactly rnkr-rs's WAL fencing, generalized.
 - **Ephemeral targets are excluded from the lease path** (R-PLC-10):
   `Ownership::Exclusive` governs domain targets only; allocated ids are
   never written to the lease table. Their placement bound is the HRW
@@ -508,22 +535,34 @@ proven. Wire protocol and placement are independent of this choice.
 
 The poll loop's view-change behavior mirrors rnkr-rs
 `ClusterLocator::apply_view`: swap the view on content-hash change,
-unload-and-release targets that moved away.
+unload-and-release targets that moved away. Verified by
+`registry.rs::exclusive_tests` (unit, paused clock), the fabric cases
+`exclusive_lease_refuses_a_second_live_holder` (membership-partitioned
+nodes over one shared lease table) and
+`grow_view_move_out_releases_the_lease` (`tests/fabric_memory.rs`),
+`exclusive_stamps_the_stub_epoch_both_modes` (`tests/local_bypass.rs`)
+and the live-Postgres epoch lineage `exclusive_lease_epoch_lineage`
+(`tests/fabric_postgres.rs`).
 
 ## 11. Node lifecycle
 
 **[verified-in-rnkr]** Poll loop ported from `ClusterLocator`: start =
 first heartbeat + first view fetch (placeable before serving) + spawn
 loop (allocation is on demand, § 3.1 — no boot-time home search); per
-tick: heartbeat, members poll, apply view on hash change (unload/release
-moved-away targets, close departed peers),
-due batch lease renew (lost → halt). The loop checks the stop flag at the
-*top* of each iteration, not only via `watch::changed()` (the rnkr-rs
-hung-test lesson).
+tick: heartbeat, members poll, apply view on hash change (§ 10 ordering:
+ephemeral unregister scan, swap, then the leased halt + release pass
+under `Exclusive`, close departed peers). Lease renewal rides its own
+`lease_renew` interval arm of the loop (batched; lost → halt + release;
+inert under `View`) **[verified 2026-12-29]**. The loop checks the stop
+flag at the *top* of each iteration, not only via `watch::changed()` (the
+rnkr-rs hung-test lesson).
 
-**[proposed]** `shutdown()` = stop loop → stop accepting (Nack
+`shutdown()` **[verified]** = stop loop → stop accepting (Nack
 `NotAccepted`) → drain or NACK inbound queue → `release_all` → `leave` →
-close peer connections → drop pending asks with `Shutdown`.
+close peer connections → drop pending asks with `Shutdown`. The
+epoch-lineage takeovers in the § 10 suites prove the `release_all` +
+`leave` legs (a survivor takes kept rows at the bumped epoch without
+waiting for the TTL).
 
 ## 12. Configuration
 
@@ -795,7 +834,14 @@ Consequences:
    `tests/fabric_redis.rs`, `CLUSTARD_REDIS_TEST=1`).
 4. **Stage 4 — exclusive ownership + hardening**: `Ownership::Exclusive`,
    `MsgCtx.epoch`, lease-loss halt path, metrics/observability pass,
-   rnkr-rs adoption spike behind a feature branch.
+   rnkr-rs adoption spike behind a feature branch. The **exclusive-lease
+   gate slice landed 2026-12-29**: pre-activation gate with placement
+   re-check, owner-side `MsgCtx.epoch` stamping, renewal on the dedicated
+   `lease_renew` arm, loss/move-out halt with release, ephemeral exclusion
+   (R-PLC-10) — semantics recorded as **[verified 2026-12-29]** in § 10,
+   covered by the `exclusive_*` cases across the memory, local-bypass and
+   live-Postgres suites. Open in Stage 4: metrics/observability pass,
+   rnkr-rs adoption spike.
 5. **Stage 5 — replicated backend** (§ 21, **[verified 2026-12-26]**,
    clustard ADR-0001): landed with feature `replicated` + foca
    integration (`topology/replicated/`: `swim.rs` — foca Identity /

@@ -112,7 +112,7 @@ and tell.
 
 ```toml
 [dependencies]
-clustard = "0.5.1"
+clustard = "0.6.0"
 ```
 
 Default features: `postgres`, `cassandra`, `redis`, `replicated`,

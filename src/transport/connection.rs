@@ -132,7 +132,7 @@ impl Router {
                     ctx: MsgCtx {
                         from: Some(from),
                         msg_id,
-                        epoch: None, // Stage 4: exclusive-lease epoch.
+                        epoch: None, // the owner stamps the granted epoch (§ 10).
                     },
                     payload,
                     respond: None,
@@ -297,10 +297,20 @@ impl PeerConn {
             .map_err(|_| Error::Unreachable("conn queue full at dial".into()))?;
         let writer = spawn_writer(writer_stream, inbound_queue, router.stop.clone());
         // Validate the peer's Hello before serving (failure → the dial
-        // fails; the client's retry path redials).
+        // fails; the client's retry path redials). The read rides the
+        // dial budget: a listener that still accepts on a dead node's
+        // stale address (shutdown keeps it until the handle drops) must
+        // not park the dialer in an unbounded handshake read.
         let mut buf = Vec::with_capacity(64);
         let mut tmp = [0u8; 512];
-        match read_frame(&mut reader_stream, &mut buf, &mut tmp, &router).await {
+        let hello = tokio::time::timeout(
+            router.config.connect_timeout,
+            read_frame(&mut reader_stream, &mut buf, &mut tmp, &router),
+        )
+        .await
+        .ok()
+        .flatten();
+        match hello {
             Some(Frame::Hello { node_name, boot_id }) => {
                 Self::validate_handshake(&router, peer, &node_name, &boot_id)?;
             }

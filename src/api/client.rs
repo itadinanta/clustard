@@ -300,9 +300,15 @@ impl Client {
                     tx,
                 },
             );
-            match self.send_via_pool(&owner, frame.clone()).await {
-                Ok(()) => {}
-                Err(err) => {
+            // The dial + handshake rides the overall budget (R-MSG-8):
+            // a stale membership row can point at a process that still
+            // accepts TCP on its old port but never handshakes (graceful
+            // shutdown keeps the listener until the node handle drops)
+            // — an unbounded handshake would freeze the ask past its
+            // deadline. Cancellation drops the half-open stream.
+            match tokio::time::timeout(remaining, self.send_via_pool(&owner, frame.clone())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
                     self.pending.lock().expect("pending lock").remove(&msg_id);
                     if attempt < self.config.send_attempts && retryable_send(&err) {
                         // Only a dead conn justifies a redial; `Busy` is
@@ -317,6 +323,12 @@ impl Client {
                         continue;
                     }
                     return Err(err);
+                }
+                Err(_elapsed) => {
+                    // Overall deadline (R-MSG-8): terminal, like the
+                    // reply wait below.
+                    self.pending.lock().expect("pending lock").remove(&msg_id);
+                    return Err(Error::Timeout);
                 }
             }
             match tokio::time::timeout(remaining, &mut rx).await {
@@ -376,7 +388,7 @@ impl Client {
             ctx: MsgCtx {
                 from: Some(from.clone()),
                 msg_id,
-                epoch: None, // Stage 4: exclusive-lease epoch.
+                epoch: None, // the owner stamps the granted epoch (§ 10).
             },
             payload,
             respond,

@@ -204,13 +204,19 @@ still the owner's (fresh-incarnation `try_acquire` on the shared store →
 `None`; the probe runs last so its destructive acquire is harmless) and T
 still serves without re-activation.
 
-**T5 — loss halt** (`tests/fabric_memory.rs`): after activation, steal T's
-lease from the test process via `try_acquire` with a fresh `NodeIdentity`
-(new boot id ⇒ epoch bump). Within `lease_renew` + slack the victim's
-renew returns T missing ⇒ halt + warn. Subsequent asks routed per the
-(unchanged) view hit the gate → `NotAccepted`; the victim never serves
-again while the thief holds (thief TTL long enough to outlive the
-assertions).
+**T5 — loss halt** (**implemented as the paused-clock unit test**,
+`registry.rs::renew_loss_halts_and_the_next_grant_bumps`): the
+fabric variant drafted here (steal the lease from the test process via
+`try_acquire` while the victim renews) is **impossible by store
+semantics** — `renew` is holder-matched and a live renewer keeps its
+row, so a foreign `try_acquire` can only succeed after expiry, and a
+running poll loop never lets its own row expire. The unit test owns the
+renewal timing (renewals only run when the test calls `renew_held()`),
+so it realizes the loss path exactly: renew inside the TTL keeps the
+mailbox ⇒ expiry + thief `try_acquire` between renew rounds (epoch 2) ⇒
+next `renew_held` returns the row missing ⇒ halt (mailbox dropped) ⇒
+subsequent asks `NotAccepted` while the thief holds ⇒ after the thief's
+own expiry the re-grant bumps to epoch 3.
 
 **T6 — move-out release** (`tests/fabric_memory.rs`, **redesigned** per
 correction 2): start A alone on the shared store; activate T on A
@@ -314,19 +320,57 @@ A1 ──► A2 ──► A3 ──► A4          (registry; inert throughout)
 
 ## 5. Definition of done
 
-- [ ] Gate, stamping, renewal, loss halt, move-out release, panic release
+- [x] Gate, stamping, renewal, loss halt, move-out release, panic release
       wired; `None` lease handle ⇒ every mechanism inert (default `View`
       byte-identical to 0.5.2 behavior).
-- [ ] T1–T7 green in the always-running suites; T2 confirmed; T8 green
+- [x] T1–T7 green in the always-running suites; T2 confirmed; T8 green
       under `CLUSTARD_POSTGRES_TEST=1`.
-- [ ] Split-view: loser `NotAccepted` with zero loser activations (T3).
-- [ ] Idle lease survives > 2×TTL (T4); steal ⇒ halt within one renew
+- [x] Split-view: loser `NotAccepted` with zero loser activations (T3).
+- [x] Idle lease survives > 2×TTL (T4); steal ⇒ halt within one renew
       window ⇒ subsequent asks `NotAccepted` (T5).
-- [ ] Move-out ⇒ release without TTL wait (T6).
-- [ ] `ctx.epoch` `Some(≥1)` under `Exclusive` (bypass + wire), `None`
+- [x] Move-out ⇒ release without TTL wait (T6).
+- [x] `ctx.epoch` `Some(≥1)` under `Exclusive` (bypass + wire), `None`
       under `View` (T7).
-- [ ] DESIGN § 10/§ 11/§ 18 + header deviations + benchmark DESIGN +
+- [x] DESIGN § 10/§ 11/§ 18 + header deviations + benchmark DESIGN +
       rustdoc + AGENTS.md updated; no `Stage 4` stub comments left on the
       wired paths.
-- [ ] All four quality gates green (default + no-default features);
+- [x] All four quality gates green (default + no-default features);
       0.5.2 → 0.6.0 reported to the owner with justification.
+
+## 6. Completion notes (2026-12-29)
+
+- **D-e (implementer decision, reported):** the first move-out design
+  (scan before the view swap) left an indefinite-wrong-pin race — a
+  dispatch that pre-flighted on the stale view could re-acquire the just
+  released row and nothing would self-heal it. Fix: `LeaseGate` carries
+  the node's live view; the dispatch gate re-checks placement under the
+  `live` lock (moved-away → terminal `NotAccepted`), and the node runs
+  `registry.apply_view` (ephemeral) → view swap → `registry.move_out_leased()`
+  (leased halt + release, one `live` guard). Lock order `live → view(read)`
+  everywhere. Record: DESIGN § 10 "Move-out ordering" + the
+  `move_out_halts_and_releases_before_the_ttl` unit test.
+- **Transport fix found by T8 (pre-existing bug, not gate-specific):**
+  a graceful shutdown keeps the TCP listener bound until the node handle
+  drops, so a stale-view dial to the dead node *connected* and the
+  unbounded `Hello` read hung the ask past its deadline. Fixed: the
+  ensure-and-write step rides the remaining send budget (R-MSG-8,
+  `client.rs::run_exchange`) and the dial-side handshake read is bounded
+  by `connect_timeout` (`connection.rs::PeerConn::dial`). Recorded in
+  DESIGN § 7 send step 2.
+- Tests as landed: `registry.rs::exclusive_tests` (5, paused clock: T1
+  grant/stamp/refuse/takeover, T5 renewal-loss halt, T6 unit + re-check
+  refusal, Busy mapping, ephemeral skip), `fabric_memory.rs`
+  (`exclusive_lease_refuses_a_second_live_holder` +
+  `grow_view_move_out_releases_the_lease`), `local_bypass.rs`
+  (`exclusive_stamps_the_stub_epoch_both_modes`), `fabric_postgres.rs`
+  (`exclusive_lease_epoch_lineage`, live PG). T1's `View`-variant unit
+  leg was not added — `gate: None` is inert by construction and T7 + the
+  untouched default suites cover the posture.
+- Gates: `cargo test` (26 lib + all fabric/store suites),
+  `--no-default-features`, `clippy --all-targets --all-features`,
+  `fmt --check`, rustdoc `-D warnings` green; live suites green:
+  `CLUSTARD_POSTGRES_TEST=1`, `CLUSTARD_CASSANDRA_TEST=1`,
+  `CLUSTARD_REDIS_TEST=1`.
+- Version: 0.5.2 → **0.6.0** (0.x MINOR for the user-visible activation
+  of `Ownership::Exclusive` + `MsgCtx.epoch` stamping + the send-budget
+  semantics).

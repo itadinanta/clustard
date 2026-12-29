@@ -12,16 +12,19 @@ Q1–Q5 resolved).
 This file keeps **current state and constraints only**. Per-session history
 goes to the git log.
 
-## Status (as of 2026-12-28)
+## Status (as of 2026-12-29)
 
-- Single crate `clustard` v0.5.1, edition 2024, **one directory per
+- Single crate `clustard` v0.6.0, edition 2024, **one directory per
   module** (`core/`, `topology/`, `mapping/`, `serialization/`,
   `transport/`, `routing/`, `api/`), public API re-exported at the crate
   root. Quality gates (`test`, `clippy --all-targets`, `fmt --check`,
   rustdoc `-D warnings`) green.
-- DESIGN § 18: Stages 1–3 and 5 are implemented; **Stage 4 is the open
-  one** — exclusive-ownership lease policy (`MsgCtx.epoch` is still
-  `None`), hardening, rnkr-rs adoption spike.
+- DESIGN § 18: Stages 1–3 and 5 are implemented; **Stage 4 is partially
+  implemented** — the exclusive-lease gate slice landed 2026-12-29
+  (`Ownership::Exclusive` pre-activation gate + placement re-check, owner
+  `MsgCtx.epoch` stamping, renewal on the dedicated `lease_renew` arm,
+  loss/move-out halt with release; DESIGN § 10 `[verified 2026-12-29]`).
+  Open: metrics/observability pass, rnkr-rs adoption spike.
 - Coordination backends, each a type implementing both store traits:
   `StubStore` (single-node, epoch-1 grants), `MemoryStore` (feature
   `test-util`, shared in-process tables on the tokio clock),
@@ -42,7 +45,10 @@ goes to the git log.
   `fabric_memory`, `fabric_replicated`, `fabric_single_node`,
   `local_bypass`; env-gated live suites per DB backend (Conventions).
   The ask/tell fabric (DESIGN Layer 2) is verified by these suites — the
-  old "proposed, unverified" caveat no longer applies to it.
+  old "proposed, unverified" caveat no longer applies to it. The § 10
+  exclusive gate is verified by the registry unit tests plus the
+  `exclusive_*` cases in `fabric_memory`, `local_bypass` and
+  `fabric_postgres`.
 - `benchmark` example: ping (named + ephemeral ask) and roundrobin (tell
   ring); default single stub node over the loopback carrier,
   `--backend memory|postgresql|cassandra|redis|replicated --nodes N` for
