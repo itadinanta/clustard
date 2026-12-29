@@ -11,7 +11,8 @@
 //! membership-projection rebuild from `Foca::iter_members` — the
 //! notification callback cannot read the member map while foca holds
 //! the runtime borrow, so notifications only set the joined/defunct
-//! flags and the rebuild derives the rows.
+//! flags and journal the `topology:` transitions; the rebuild derives
+//! the rows and emits the journal with the fresh total node count.
 //!
 //! The projection rule is § 21.2's one-row-per-name with one
 //! deliberate refinement (recorded in DESIGN § 21.6): the row kept for
@@ -467,17 +468,13 @@ impl SwimShared {
     }
 
     /// Flip the joined flag + watch (called by the swim loop on foca
-    /// `Active`/`Idle`), journalling the transitions at INFO.
-    fn set_joined(&self, joined: bool) {
-        let prev = self.joined.swap(joined, Ordering::SeqCst);
-        if prev != joined {
-            if joined {
-                tracing::info!("topology: joined the cluster (gossip)");
-            } else {
-                tracing::info!("topology: no live peers remain; resuming seed discovery (§ 21.5)");
-            }
-        }
+    /// `Active`/`Idle`); returns whether this call flipped the flag.
+    /// The INFO journalling of the transition is loop-side — it needs
+    /// the fresh total node count from the next projection rebuild.
+    fn set_joined(&self, joined: bool) -> bool {
+        let flipped = self.joined.swap(joined, Ordering::SeqCst) != joined;
         self.joined_tx.send_replace(joined);
+        flipped
     }
 }
 
@@ -587,6 +584,35 @@ pub(crate) enum SwimEvent {
 /// signature is sync because foca must never block).
 type SendFn = Box<dyn Fn(SwarmId, &[u8]) + Send>;
 
+/// A `topology:` transition noticed by the notification callback. The
+/// callback cannot read the member map while foca holds the runtime
+/// borrow, so it only journals the event; the loop emits the line
+/// after the next projection rebuild, with the fresh total node count.
+enum TopoEvent {
+    /// foca `Active`: known by at least one live member.
+    Joined,
+    /// foca `Idle`: everyone we knew is gone; seed discovery resumes.
+    Isolated,
+    /// Our own `leave_cluster` completed.
+    Left,
+    /// The cluster declared us Down; the node removes itself.
+    DeclaredDown,
+}
+
+impl TopoEvent {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Joined => "topology: joined the cluster (gossip)",
+            Self::Isolated => "topology: no live peers remain; resuming seed discovery (§ 21.5)",
+            Self::Left => "topology: left the cluster (graceful leave completed)",
+            Self::DeclaredDown => {
+                "topology: this node was declared Down by the cluster; \
+                 removing itself (fail fast, supervisor restarts)"
+            }
+        }
+    }
+}
+
 /// The foca runtime: sends go to the gossip pool, timers become tokio
 /// sleeps (fake-clock-friendly), notifications set the flags the
 /// rebuild step turns into projections.
@@ -594,31 +620,31 @@ struct SwimRuntime {
     send: SendFn,
     events: mpsc::Sender<SwimEvent>,
     shared: Arc<SwimShared>,
+    /// `topology:` transitions noticed since the last rebuild, emitted
+    /// by the loop with the fresh total node count.
+    journal: Vec<TopoEvent>,
 }
 
 impl Runtime<SwarmId> for SwimRuntime {
     fn notify(&mut self, notification: Notification<'_, SwarmId>) {
         match notification {
-            Notification::Active => self.shared.set_joined(true),
+            Notification::Active => {
+                if self.shared.set_joined(true) {
+                    self.journal.push(TopoEvent::Joined);
+                }
+            }
             Notification::Idle => {
                 // Everyone we knew is gone: keep the self row, drop
                 // the joined claim; the seed loop wakes and re-resolves
                 // (headless-Service replacement, § 21.5).
-                self.shared.set_joined(false);
+                if self.shared.set_joined(false) {
+                    self.journal.push(TopoEvent::Isolated);
+                }
             }
             Notification::Defunct => match (self.shared.set_left(), self.shared.is_leaving()) {
                 // foca may deliver `Defunct` repeatedly; journal once.
-                (true, true) => {
-                    // Our own `leave_cluster` ends Undead too — the
-                    // expected tail of a graceful exit.
-                    tracing::info!("topology: left the cluster (graceful leave completed)");
-                }
-                (true, false) => {
-                    tracing::error!(
-                        "topology: this node was declared Down by the cluster; \
-                         removing itself (fail fast, supervisor restarts)"
-                    );
-                }
+                (true, true) => self.journal.push(TopoEvent::Left),
+                (true, false) => self.journal.push(TopoEvent::DeclaredDown),
                 (false, _) => {}
             },
             // MemberUp/MemberDown/Rename/Rejoin: the projection is
@@ -706,6 +732,7 @@ pub(crate) fn spawn_swim_loop(
             send: Box::new(send),
             events: events_tx.clone(),
             shared: Arc::clone(&shared),
+            journal: Vec::new(),
         };
         // foca needs to hear from us at least once to start probing.
         rebuild_projection(&foca, &shared, &self_id);
@@ -716,7 +743,8 @@ pub(crate) fn spawn_swim_loop(
                     if let Err(err) = foca.leave_cluster(&mut runtime) {
                         tracing::debug!(%err, "leave announce failed");
                     }
-                    rebuild_projection(&foca, &shared, &self_id);
+                    let members_count = rebuild_projection(&foca, &shared, &self_id);
+                    flush_journal(&mut runtime, members_count);
                     // Flush window: `leave_cluster` handed the Down
                     // broadcast (and any still-pending lease-row
                     // broadcasts) to per-send tasks writing to the
@@ -729,7 +757,8 @@ pub(crate) fn spawn_swim_loop(
                 }
                 event => {
                     handle_event(&mut foca, &mut runtime, event);
-                    rebuild_projection(&foca, &shared, &self_id);
+                    let members_count = rebuild_projection(&foca, &shared, &self_id);
+                    flush_journal(&mut runtime, members_count);
                 }
             }
         }
@@ -767,8 +796,10 @@ fn handle_event(foca: &mut SwimFoca, runtime: &mut SwimRuntime, event: SwimEvent
 /// Rebuild the projection from foca's member map after every handled
 /// event (§ 21.2 refined): group by name, keep the greatest boot id,
 /// drop names whose row is `Down`, always include self, sort by
-/// `Member::cmp` for the content-hash input order.
-fn rebuild_projection(foca: &SwimFoca, shared: &SwimShared, self_id: &SwarmId) {
+/// `Member::cmp` for the content-hash input order. Returns the total
+/// node count of the projection (self included) for the `topology:`
+/// journalling.
+fn rebuild_projection(foca: &SwimFoca, shared: &SwimShared, self_id: &SwarmId) -> usize {
     let mut best: HashMap<&str, &FocaMember<SwarmId>> = HashMap::new();
     for member in foca.iter_members() {
         let name: &str = &member.id().name;
@@ -791,5 +822,21 @@ fn rebuild_projection(foca: &SwimFoca, shared: &SwimShared, self_id: &SwarmId) {
         rows.push((member_row(self_id), self_id.gossip));
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let members_count = rows.len();
     shared.publish(rows);
+    members_count
+}
+
+/// Emit the `topology:` lines journalled by the notification callback
+/// during the event that produced the just-published projection, each
+/// carrying the total node count seen from it (self included). A
+/// declared-Down stays at ERROR; the rest are INFO.
+fn flush_journal(runtime: &mut SwimRuntime, members_count: usize) {
+    for event in runtime.journal.drain(..) {
+        let msg = event.message();
+        match event {
+            TopoEvent::DeclaredDown => tracing::error!(members_count, "{msg}"),
+            _ => tracing::info!(members_count, "{msg}"),
+        }
+    }
 }

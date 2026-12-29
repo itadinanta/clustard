@@ -374,8 +374,8 @@ fn spawn_poll_loop(
 /// ephemeral move-out scan, then the swap, then close connections to
 /// departed members (R-MEM-6, § 3.1, § 10). Topology changes — members
 /// appearing, disappearing, or reappearing under a new boot id — are
-/// journalled at INFO (self's first appearance in its own view is not
-/// a change and stays silent).
+/// journalled at INFO with the total node count of the new view (self's
+/// first appearance in its own view is not a change and stays silent).
 async fn apply_view(
     me: &NodeIdentity,
     view: &Arc<RwLock<ClusterView>>,
@@ -383,6 +383,9 @@ async fn apply_view(
     pool: &Arc<PeerPool>,
     new_view: ClusterView,
 ) {
+    // Total node count of the incoming view (self included), journalled
+    // with every `topology:` line.
+    let members_count = new_view.len();
     let departed: Vec<String> = {
         let current = view.read().await;
         let old: HashMap<&str, &str> = current
@@ -408,13 +411,13 @@ async fn apply_view(
                 None if m.node_id == me.node_id() => {}
                 None => {
                     tracing::info!(
-                        node = %m.node_id, address = %m.address,
+                        node = %m.node_id, address = %m.address, members_count,
                         "topology: member joined"
                     )
                 }
                 Some(boot) if boot != &m.boot_id => {
                     tracing::info!(
-                        node = %m.node_id, old_boot = %boot, new_boot = %m.boot_id,
+                        node = %m.node_id, old_boot = %boot, new_boot = %m.boot_id, members_count,
                         "topology: member restarted (new incarnation)"
                     )
                 }
@@ -424,7 +427,7 @@ async fn apply_view(
         departed
     };
     tracing::debug!(
-        members = new_view.len(),
+        members_count,
         content_hash = new_view.content_hash(),
         "view change"
     );
@@ -435,7 +438,7 @@ async fn apply_view(
     // Drop conns to nodes no longer in the view (R-MEM-6); their traffic
     // is gone, redial happens lazily if a row reappears.
     for name in departed {
-        tracing::info!(peer = %name, "topology: member departed; closing peer connection");
+        tracing::info!(peer = %name, members_count, "topology: member departed; closing peer connection");
         pool.close(&name);
     }
 }
