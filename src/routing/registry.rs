@@ -1,11 +1,10 @@
 //! Routing messages to targets: the live-target registry, the activation
-//! factory seam and the ephemeral registry (DESIGN § 9 / § 9.1,
-//! `[proposed]`).
+//! factory seam and the ephemeral registry (DESIGN § 9 / § 9.1).
 //!
 //! Each node keeps `target bytes → mailbox` (bounded `mpsc` + one handler
 //! task): the **single writer per target** (R-MSG-11) — exactly one task
-//! processes a live target's mailbox, the rnkr-rs single-owner-task
-//! invariant (parent ADR-0004) arriving as a library property. Not an
+//! processes a live target's mailbox, the single-owner-task invariant
+//! (parent ADR-0004) arriving as a library property. Not an
 //! ordering guarantee across the network (R-MSG-10).
 //!
 //! The seam is a virtual-actor model (HRW placement ≈ Akka Cluster
@@ -107,7 +106,7 @@ pub(crate) struct Mailbox {
 /// the id hashes here under the allocating view; **RAII** — dropping
 /// the handle unregisters it from the ephemeral registry.
 ///
-/// Never leased (R-PLC-10, owner ruling 2026-12-22): coordination-free
+/// Never leased (R-PLC-10): coordination-free
 /// by design. If a view change moves the id away, a `watch_moved` signal
 /// fires + warn logs; inbound traffic then hits the ordinary discard
 /// rule and in-flight asks time out — the app re-allocates (ids are
@@ -204,7 +203,7 @@ impl Registry {
     /// Caps (max live targets, concurrent activations, mailbox full) →
     /// `Error::Busy`; refusal/timeout/shutdown → `Error::NotAccepted`.
     /// Under `Ownership::Exclusive` the lease gate runs before
-    /// activation; not-held → `Nack(NotAccepted)` (§ 10, Stage 4).
+    /// activation; not-held → `Nack(NotAccepted)` (§ 10).
     pub(crate) async fn dispatch(
         self: &Arc<Self>,
         target: TargetId,
@@ -465,7 +464,7 @@ impl Registry {
             .contains_key(id)
     }
 
-    /// Apply a new view (§ 11 / rnkr `apply_view`): scan the ephemeral
+    /// Apply a new view (§ 11): scan the ephemeral
     /// registry — ids the new view no longer places here fire their
     /// `watch_moved` signal + warn log and are unregistered (§ 3.1).
     /// The leased move-out pass is separate ([`Self::move_out_leased`]),
@@ -597,8 +596,8 @@ impl Registry {
             live.drain().collect()
         };
         // Queues drop unwritten: in-flight inbound messages were NACKed
-        // or die with the node (§ 11 drain-or-NACK; the spike takes the
-        // NACK side — no drain).
+        // or die with the node (§ 11 drain-or-NACK, implemented as
+        // NACK-only — no drain).
         tracing::debug!(count = drained.len(), "registry shut down");
     }
 }

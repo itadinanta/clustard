@@ -42,7 +42,7 @@ mode, Postgres, Cassandra and Redis coordination stores, in-memory test
 store, and the opt-in replicated gossip backend (DESIGN § 21, feature
 `replicated`, **[verified 2026-12-26]** — clustard ADR-0001).
 
-Not goals in v1 (each gets re-evaluation, § 15):
+Not goals in v1 (each gets re-evaluation, § 15 / § 16):
 
 - No message durability or replay — delivery guarantees are network/routing
   level only; persisting accepted messages is the application's job (rnkr-rs
@@ -519,23 +519,19 @@ periodic spread is the anti-entropy round) and no gossip connect timeout
 
 ## 15. Open questions (for the owner)
 
+Owner calls still pending. Resolved questions moved to § 16.
+
 - **Q1** Fan-out mode for tells (send to *all* live members, receivers
   apply the discard rule): useful addition for extreme-divergence
   tolerance, or keep the single-owner send + NACK retry as the only v1
   path? (v1 design: retry only.)
-- **Q2** Receiver-side forwarding (a non-owner forwards once, hop-guarded,
-  like rnkr's HTTP proxy) vs the design's pure sender-side retry:
+- **Q2** Receiver-side forwarding (a non-owner forwards once, hop-guarded)
+  vs the design's pure sender-side retry:
   forwarding hides latency from clients but complicates the semantics.
   (v1 design: no forwarding.)
 - **Q3** Handshake strictness default (log vs reject on boot-id
-  mismatch).
-- **Q4** Non-member clients (a thin client that asks through a member
-  proxy) and sending *from* a target id the sender does not host (reply
-  routing requires ownership) — deferred to v2; confirm.
-- **Q5** TLS timing for the peer transport (rnkr-rs posture: edge owns
-  TLS; internal traffic plaintext on the pod network). mTLS over raw TCP
-  or an HTTPS-based carrier is a later option to keep open, not to be
-  implemented (R-TRN-7; owner note 2026-12-22).
+  mismatch). `Config::handshake_policy` ships both options; the default
+  is `LogAndServe`.
 - **Q6** Ephemeral move-out ergonomics: signal + app re-allocates (design
   default), or library-side auto re-allocation/indirection?
 - **Q7** The target/activation/mailbox seam is a virtual-actor model
@@ -543,7 +539,7 @@ periodic spread is the anti-entropy round) and no gossip connect timeout
   hand-rolled per-target tokio tasks and adopt only the model (design
   default — runtime control, wire-codec control and the no-serde
   constraint are the reasons; DESIGN § 9.1)?
-- **Q8** Alternative transport carriers (owner note 2026-12-22): keep
+- **Q8** Alternative transport carriers: keep
   framed TCP as v1's only carrier behind the carrier-agnostic codec
   (R-TRN-6, design default), and schedule **raw HTTP** (one frame
   exchange per request/response, not REST) and/or **WebSocket**
@@ -551,15 +547,9 @@ periodic spread is the anti-entropy round) and no gossip connect timeout
   communication, authentication)? If adopted, which header scheme binds
   to node identity, and does mTLS ride in via the HTTPS carrier or the
   raw-TCP TLS variant (Q5, R-TRN-7)?
-- **Q9** Replicated backend (DESIGN § 21, clustard ADR-0001). Resolved
-  2026-12-26: **(a) foca accepted** (owner, ADR committed); the seed
-  model narrowed by owner ruling (R-SED-1..5 — explicit `host:port`
-  list, retry-forever join, self-removal; the pre-discovery-only stub
-  fallback was superseded 2026-12-28: no single-node switch, keep
-  polling) and the headless-Service compatibility question **investigated
-  and confirmed** (R-SED-5) — so the `kube`-API seed source is dropped.
-  Owner calls still open — the 2026-12-26 implementation shipped with
-  the defaults below, each trivially flippable:
+- **Q9** Replicated backend (DESIGN § 21) — remaining owner calls,
+  each trivially flippable (the implementation shipped with these
+  defaults):
   **(b)** ship feature `replicated` **default-on** (implemented
   default-on, consistency with the store backends) or default-off while
   experimental? **(c)** liveness projection `Alive ∪ Suspect` (design
@@ -570,3 +560,25 @@ periodic spread is the anti-entropy round) and no gossip connect timeout
   confirm the § 21.1 posture that `Ownership::Exclusive` is *advisory*
   under partition with this backend (implemented as such: the grant is
   placement-gated, no fencing) (strict fencing ⇒ store backend)?
+
+## 16. Resolved questions
+
+Decided owner calls, kept as requirement boundaries (history in DESIGN
+and the git log):
+
+- **Q4** Non-member clients and sending *from* a target id the sender
+  does not host — deferred to v2, confirmed by the owner: v1 rejects
+  client-side (`Error::NotHosted` / `Error::Unroutable`); a
+  member-proxy shim is recorded future work (DESIGN § 17).
+- **Q5** TLS timing for the peer transport — not in v1: plaintext
+  inside the trusted network, the edge owns TLS (owner note
+  2026-12-22, R-TRN-7). mTLS over raw TCP or an HTTPS-based carrier
+  stays open via the transport seam; revisit scheduled February 2027
+  (parent ADR-0007), rustls with the explicit ring provider when it
+  lands.
+- **Q9(a)** Replicated-backend SWIM engine — foca accepted (owner,
+  2026-12-26; clustard ADR-0001 committed). The seed model is settled
+  by R-SED-1..5: explicit `host:port` seeds, retry-forever join, exact
+  self-filter, no single-node mode switch. Headless-Service
+  compatibility investigated and confirmed (R-SED-5), so the
+  `kube`-API seed source is dropped.

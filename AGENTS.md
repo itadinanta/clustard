@@ -59,11 +59,10 @@ goes to the git log.
   `docs/QuickStart.md`, crates.io metadata. Full dependency tree scanned
   for Apache-2.0 compatibility; the only note is **foca 2.0 (MPL-2.0**,
   file-level copyleft), recorded in the README.
-- Open questions: Q1–Q8 in REQUIREMENTS § 15 (fan-out mode, receiver
+- Open questions: Q1–Q3;Q6-Q8 in REQUIREMENTS § 15 (fan-out mode, receiver
   forwarding, handshake strictness, non-member clients, TLS timing,
   ephemeral move-out ergonomics, actix vs hand-rolled actors, alternative
-  carriers) plus Q9 items (b)–(e) (feature default, suspect-as-live, UDP
-  carrier, advisory-Exclusive confirmation).
+  carriers).
 
 ## Settled decisions — do not re-litigate
 

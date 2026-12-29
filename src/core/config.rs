@@ -16,8 +16,8 @@ pub enum Ownership {
     /// accept only while held; renewal runs on a dedicated interval in
     /// the poll-loop task; on loss, on move-out under a view change, or
     /// on a handler panic halt + unload and release (§ 9.1, § 10). The
-    /// granted `Epoch` surfaces as `MsgCtx::epoch` — rnkr-rs's WAL
-    /// fencing, generalized.
+    /// granted `Epoch` surfaces as `MsgCtx::epoch` for
+    /// application-level fencing.
     ///
     /// Ephemeral targets are **excluded** from the lease path (R-PLC-10):
     /// they are never written to the lease table.
@@ -73,8 +73,7 @@ pub struct Config {
     /// connection. Acceptance semantics are identical (ack/refusal after
     /// activation, `Busy` retryable); only the carrier differs. Default
     /// `true`; set `false` for uniform wire routing of every message
-    /// (exercises the codec on self-addressed traffic — the behavior
-    /// DESIGN § 7 originally prescribed).
+    /// (exercises the codec on self-addressed traffic).
     pub local_bypass: bool,
     /// How to treat boot-id-mismatched `Hello`s (Q3).
     pub handshake_policy: HandshakePolicy,

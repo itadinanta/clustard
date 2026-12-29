@@ -1,8 +1,5 @@
 //! The **target lease table**: per-target writer exclusion for
-//! non-ephemeral targets (DESIGN § 10, `[verified-in-rnkr]` mechanics).
-//! Ported from rnkr-rs `rnkr-cluster/src/store.rs` as
-//! `LeaderboardLeaseStore` → [`LeaseStore`], generalized
-//! `BoardKey` → [`TargetId`](crate::TargetId).
+//! non-ephemeral targets (DESIGN § 10).
 //!
 //! The node lease table (topology) lives in
 //! [`crate::topology::MembershipStore`]; one backend type implements
@@ -18,8 +15,7 @@ use crate::core::{NodeIdentity, Result, TargetId};
 /// Per-target fencing epoch: the only ordered token in the cluster
 /// (monotonic `i64`, bumped by the store **only on a lease holder
 /// change**). Surfaced to the application as `MsgCtx::epoch` so apps can
-/// stamp their own durable state (rnkr-rs: WAL fencing; parent ADR-0001
-/// D4).
+/// stamp their own durable state (parent ADR-0001 D4).
 pub type Epoch = i64;
 
 /// Per-target writer exclusion under `Ownership::Exclusive` (DESIGN § 10):

@@ -1,6 +1,4 @@
-//! The **node lease table**: who is alive (DESIGN § 5, `[verified-in-rnkr]`).
-//! Ported from rnkr-rs `rnkr-cluster/src/store.rs` as
-//! `MembershipTableStore` → [`MembershipStore`].
+//! The **node lease table**: who is alive (DESIGN § 5).
 //!
 //! Liveness is **store-side time**, not a version — rows expire by TTL,
 //! node clocks never enter the protocol, so the member set can change

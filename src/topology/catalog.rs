@@ -68,8 +68,8 @@ fn has_identifier_brace(sql: &str) -> bool {
 
 /// Rejects anything that is not a lowercase identifier
 /// (`[a-z][a-z0-9_]{0,47}`) — the catalog interpolates it unquoted, so
-/// only a known-safe shape may reach the server (ported from rnkr-rs;
-/// the same rule serves PostgreSQL schemas and Cassandra keyspaces).
+/// only a known-safe shape may reach the server (the same rule serves
+/// PostgreSQL schemas and Cassandra keyspaces).
 /// Redis interpolates only crate-owned prefix constants (never user
 /// input), so nothing needs validating there and the helpers are only
 /// compiled for the SQL-family backends.

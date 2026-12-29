@@ -5,7 +5,7 @@
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// The coordination store failed (connection, query, conditional-write
-    /// retry exhaustion) — the ported rnkr-rs `ClusterError::Store`.
+    /// retry exhaustion).
     #[error("cluster store error: {0}")]
     Store(String),
     /// No live member set yet (or the store was unreachable at the last
@@ -26,8 +26,7 @@ pub enum Error {
     /// the answer frame's `status=Error` payload). Distinct from
     /// [`Error::NotAccepted`] (delivery or activation refused before the
     /// handler ran): here the target accepted the message and its logic
-    /// failed. Added by the examples/benchmark spike, owner-approved
-    /// 2026-12-22 (DESIGN § 13). The string is the remote diagnostic —
+    /// failed (DESIGN § 13). The string is the remote diagnostic —
     /// untrusted text from the peer.
     #[error("remote handler error: {0}")]
     Remote(String),
@@ -70,6 +69,5 @@ pub enum Error {
     LeftCluster(String),
 }
 
-/// Convenience alias for clustard results (ported from rnkr-rs
-/// `store::Result`).
+/// Convenience alias for clustard results.
 pub type Result<T> = std::result::Result<T, Error>;

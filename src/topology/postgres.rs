@@ -1,10 +1,8 @@
-//! The Postgres coordination store (DESIGN § 14, feature `postgres`,
-//! `[verified-in-rnkr, schema generalized]`). Ported from rnkr-rs
-//! `rnkr-cluster/src/postgres_store.rs`: one type implements **both**
-//! traits over one deadpool pool; DDL auto-creates
-//! (`CREATE SCHEMA IF NOT EXISTS`, tables `IF NOT EXISTS`).
+//! The Postgres coordination store (DESIGN § 14, feature `postgres`).
+//! One type implements **both** traits over one deadpool pool; DDL
+//! auto-creates (`CREATE SCHEMA IF NOT EXISTS`, tables `IF NOT EXISTS`).
 //!
-//! Schema (generalized: `target bytea` replaces rnkr's `board_key text`):
+//! Schema:
 //!
 //! ```text
 //! members(node_id text PRIMARY KEY, boot_id text NOT NULL,
@@ -15,9 +13,8 @@
 //!        epoch bigint NOT NULL, expires_at timestamptz NOT NULL)
 //! ```
 //!
-//! Semantics carried over verbatim from the rnkr-rs statements (verified
-//! live on PostgreSQL 19 there, re-verified live here — live suite in
-//! `tests/postgres_store.rs`, `CLUSTARD_POSTGRES_TEST=1`): all expiry is
+//! Semantics (live suite `tests/postgres_store.rs`,
+//! `CLUSTARD_POSTGRES_TEST=1`): all expiry is
 //! store-side `now()`; the acquire is a single-statement CAS; release
 //! expires but keeps the row (epoch lineage stays monotonic); renew
 //! returns the still-held set via `RETURNING`.
@@ -79,11 +76,11 @@ const TABLE_NAME_MEMBERS: &str = "members";
 const TABLE_NAME_LEASES: &str = "leases";
 
 /// Pool size: the coordination store is a low-rate poll loop plus lease
-/// CAS, never a hot data path (same sizing as rnkr's cluster pool).
+/// CAS, never a hot data path.
 const POOL_MAX_SIZE: usize = 16;
 
 /// Where the two tables live: schema name plus an optional table-name
-/// prefix (ported from rnkr-rs `ClusterSchema`).
+/// prefix.
 #[derive(Debug, Clone)]
 pub struct ClusterSchema {
     /// Schema to auto-create and own: `[a-z][a-z0-9_]{0,47}`.
@@ -114,7 +111,7 @@ impl ClusterSchema {
 }
 
 /// Prepared statement set (text only; `prepare_cached` per pooled
-/// connection, matching the rnkr-rs cluster store).
+/// connection).
 #[derive(Debug)]
 struct Statements {
     member_upsert: String,
@@ -175,8 +172,7 @@ impl Statements {
 /// (topology) and the target lease table (non-ephemeral exclusivity).
 ///
 /// All expiry is store-side; the acquire is the single-statement CAS and
-/// release expires-but-keeps-the-row, per the ported rnkr-rs statements
-/// (verified live on PostgreSQL 19).
+/// release expires-but-keeps-the-row (DESIGN § 14).
 #[derive(Debug)]
 pub struct PostgresStore {
     pool: Pool,

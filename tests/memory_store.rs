@@ -1,12 +1,12 @@
 //! `MemoryStore` coordination tests (DESIGN § 5, R-TST-3): the semantics
-//! suite ported from `tests/postgres_store.rs`, run on the **paused
+//! suite of `tests/postgres_store.rs`, run on the **paused
 //! tokio clock** — `start_paused` + `tokio::time::advance` drive every
 //! expiry deterministically (the whole point of the in-process pair:
 //! store-side TTL behavior asserted without wall-clock sleeps, and
 //! without `CLUSTARD_POSTGRES_TEST`).
 //!
 //! Parity contract: `MemoryStore` mirrors the `postgres.cluster`
-//! statements, so each ported test asserts the same observable behavior
+//! statements, so each test asserts the same observable behavior
 //! as its live-database twin; the two extra cases at the end pin the
 //! sub-second semantics the PG suite could not cheaply reach.
 

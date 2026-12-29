@@ -1,4 +1,4 @@
-//! The **establishment seam** (DESIGN § 8, `[proposed]`, R-TRN-6/7): the
+//! The **establishment seam** (DESIGN § 8, R-TRN-6/7): the
 //! boundary between "obtain a byte stream to/from peer X" and everything
 //! above it (handshake, reader/writer tasks, dispatch). v1 implements it
 //! with plain TCP; the seam keeps TLS/mTLS (a certificate naming the node
@@ -86,7 +86,7 @@ impl Transport for TcpTransport {
     }
 }
 
-/// The single-node [`Transport`] carrier (examples/benchmark spike, R-SNG-2):
+/// The single-node [`Transport`] carrier (R-SNG-2):
 /// `dial` returns one end of a `tokio::io::duplex` pair and hands the
 /// other end to this transport's own accept queue, so a node dialing
 /// itself runs the **full** frame path — handshake, codec, bounded

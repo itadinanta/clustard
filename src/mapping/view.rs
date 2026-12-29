@@ -1,7 +1,6 @@
 //! Pure placement: the rendezvous (HRW) owner of a target over the live
-//! member set, and the content-hashed cluster view. Ported from rnkr-rs
-//! `rnkr-cluster/src/view.rs` with one change: keys are **bytes**, not
-//! strings (DESIGN § 4, `[verified-in-rnkr]`; R-PLC-3/4).
+//! member set, and the content-hashed cluster view. Keys are **bytes**,
+//! not strings (DESIGN § 4; R-PLC-3/4).
 //!
 //! Hashing is **xxHash64 with an explicit fixed seed** over
 //! length-prefixed fields, never `std`'s `DefaultHasher` (whose algorithm
@@ -21,13 +20,12 @@ use crate::topology::Member;
 /// ASCII; DESIGN § 4). Part of the wire-stable protocol: never change
 /// without updating the golden vectors **and** a cluster-wide coordinated
 /// rollout. clustard is its own protocol — the seed deliberately differs
-/// from rnkr-rs's (`R-CMP-3`: one-time reshuffle at adoption).
+/// from the parent project's (R-CMP-3).
 const HASH_SEED: u64 = 0x43_4C_53_54;
 
 /// One length-prefixed field into the hash stream, so field boundaries
 /// cannot shift the digest (`[b"ab"]` and `[b"a", b"b"]` hash
-/// differently). Framing: 8-byte LE length, then the bytes — rnkr-rs
-/// framing, generalized from `&str` to bytes.
+/// differently). Framing: 8-byte LE length, then the bytes.
 fn write_field(hasher: &mut XxHash64, field: &[u8]) {
     hasher.write(&(field.len() as u64).to_le_bytes());
     hasher.write(field);

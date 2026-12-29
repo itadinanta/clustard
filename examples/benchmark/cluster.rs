@@ -2,7 +2,7 @@
 //! selection ([`Backend`] + [`ClusterOpts`]) and the start/teardown of
 //! one or many [`ClusterNode`]s in this process ([`Cluster`]).
 //!
-//! `stub` (the default) is the original spike mode: the [`StubStore`]
+//! `stub` (the default) is the single-node mode: the [`StubStore`]
 //! pair on the in-process loopback carrier, exactly one node. Every
 //! other backend runs the same node code against a shared coordination
 //! store over real loopback TCP: [`MemoryStore`] (feature `test-util`,

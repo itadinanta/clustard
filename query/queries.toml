@@ -1,7 +1,7 @@
 # clustard statement catalog (DESIGN § 14, § 19). Embedded into the binary
 # with `include_str!` and parsed when a store connects — statements are
 # never read from disk at runtime. Parse-only `toml_edit`, no serde
-# (ADR-0003 spirit), same pattern as rnkr-rs `query/queries.toml`.
+# (ADR-0003 spirit).
 #
 # `{schema}`, `{members}` and `{leases}` are substituted with the validated
 # `ClusterSchema` identifiers at connect; a leftover placeholder is an
@@ -9,16 +9,15 @@
 # one statement (no trailing semicolon); the DDL is idempotent
 # (`IF NOT EXISTS`).
 #
-# Ported from rnkr-rs `[postgres.cluster]` with one generalization
-# (DESIGN § 14): the lease key is the opaque target blob
-# (`target bytea`), not a leaderboard `board_key text`. All expiry is
+# The lease key is the opaque target blob (`target bytea`), not a
+# structured board key (DESIGN § 14). All expiry is
 # store-side (`now()`); node clocks never enter the protocol. The TTL
 # parameter is microseconds as `$n::bigint * interval '1 millisecond'` —
 # a bare `$n * interval ...` infers `numeric` and PostgreSQL has no bigint
 # cast for it (the parameter type must be pinned explicitly).
 #
-# rnkr's `lease_live_for_node` (WAL-recovery query) is deliberately absent:
-# no clustard trait method needs it.
+# A WAL-recovery query is deliberately absent: no clustard trait method
+# needs one.
 
 [postgres.cluster.statements]
 
@@ -46,7 +45,7 @@ member_leave = """
 DELETE FROM {members}
 WHERE node_id = $1 AND boot_id = $2"""
 
-# The single-statement CAS, verified live on PostgreSQL 19 in rnkr-rs:
+# The single-statement CAS:
 # self-renewal keeps the epoch (the CASE), a live foreign holder matches
 # zero rows, expiry or an incarnation change bumps the epoch.
 lease_try_acquire = """
@@ -72,7 +71,7 @@ WHERE node_id = $1 AND boot_id = $2 AND target = ANY($4)
 RETURNING target"""
 
 # Release expires the row but keeps it: deleting would restart the epoch
-# lineage at 1 and weaken fencing (§ 9.1, verified live in rnkr-rs).
+# lineage at 1 and weaken fencing (§ 9.1).
 lease_release = """
 UPDATE {leases}
 SET expires_at = now()
@@ -115,8 +114,8 @@ create_leases_holder_index = """
 CREATE INDEX IF NOT EXISTS {leases_name}_holder ON {leases} (node_id, boot_id)"""
 
 # --------------------------------------------------------------------------
-# Cassandra coordination store (DESIGN § 19), verified live on Apache
-# Cassandra 5.0.9 (live suite `tests/cassandra_store.rs`,
+# Cassandra coordination store (DESIGN § 19) (live suite
+# `tests/cassandra_store.rs`,
 # `CLUSTARD_CASSANDRA_TEST=1`).
 #
 # Liveness is the row TTL (`USING TTL ?`, integer seconds — Cassandra
@@ -127,12 +126,12 @@ CREATE INDEX IF NOT EXISTS {leases_name}_holder ON {leases} (node_id, boot_id)""
 #
 # Cassandra TTLs are **per cell**, so a renew must rewrite every non-PK
 # column in one `UPDATE … USING TTL ? SET …` (a partial rewrite lets the
-# untouched cells expire first); verified live: a renewed row outlives its
-# original TTL, an untouched one expires.
+# untouched cells expire first; a renewed row must outlive its
+# original TTL as a whole).
 #
 # Conditional writes (`IF …`) are LWTs: the result always carries an
 # `[applied]` boolean, and a *rejected* LWT additionally returns the
-# current values — in **unspecified column order** (verified:
+# current values — in **unspecified column order** (observed:
 # `[applied], target, boot_id, node_id`), so the store reads them by
 # column name, never by position.
 #
@@ -152,7 +151,7 @@ INSERT INTO {members} (node_id, boot_id, address)
 VALUES (?, ?, ?) USING TTL ?"""
 
 # Full-table read: expired rows are gone server-side, so no WHERE. A
-# coordinator-wide scan needs no ALLOW FILTERING (verified live); row
+# coordinator-wide scan needs no ALLOW FILTERING; row
 # order is unspecified — the view sorts before hashing.
 member_select_all = """
 SELECT node_id, boot_id, address FROM {members}"""

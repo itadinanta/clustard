@@ -73,12 +73,12 @@
 //!
 //! Canonical record of semantics: [`docs/DESIGN.md`](../docs/DESIGN.md)
 //! and [`docs/REQUIREMENTS.md`](../docs/REQUIREMENTS.md) — they are the
-//! source of truth over the implementation. Stages 1–2 (DESIGN § 18)
-//! are implemented; the `benchmark` example
+//! source of truth over the implementation (stage status: DESIGN § 18).
+//! The `benchmark` example
 //! (`cargo run --example benchmark -- ping`) runs the fabric end to end
 //! on one node, or an in-process N-node cluster over loopback TCP with
 //! `--backend memory|postgresql|cassandra|redis|replicated --nodes N`
-//! (see `docs/QuickStart.md`). Stage 3's
+//! (see `docs/QuickStart.md`). The store
 //! backends implement both store traits against live databases:
 //! `PostgresStore` (feature `postgres`, DESIGN § 14), `CassandraStore`
 //! (feature `cassandra`, DESIGN § 19) and `RedisStore` (feature `redis`,
@@ -93,7 +93,7 @@
 //!
 //! # Module map (DESIGN § 15)
 //!
-//! **Layer 1 — coordination** (ported from rnkr-rs `rnkr-cluster`):
+//! **Layer 1 — coordination**:
 //! - [`core`] — basics shared by every layer: [`NodeIdentity`] (name +
 //!   incarnation boot id), [`TargetId`] (the opaque binary party),
 //!   [`Error`]/[`Result`], [`Config`].
@@ -108,14 +108,14 @@
 //!   **target lease table** [`LeaseStore`] and [`Epoch`] fencing for
 //!   non-ephemeral targets.
 //!
-//! **Layer 2 — fabric** (new, `[proposed]`, crate-internal):
+//! **Layer 2 — fabric** (crate-internal):
 //! - [`serialization`] — message serialization: framed binary,
 //!   hand-rolled codec, no serde (DESIGN § 6).
 //! - [`transport`] — message transport: one persistent connection per
 //!   peer pair, the establishment seam that keeps TLS/mTLS and
 //!   alternative carriers open (R-TRN-6/7).
 //!
-//! **Layer 3 — application seam** (new):
+//! **Layer 3 — application seam**:
 //! - [`routing`] — routing messages to targets: the activation [`Factory`]
 //!   (create-or-refuse callback), the per-target [`Target`] handler with
 //!   its bounded mailbox (single writer, R-MSG-11), [`MsgCtx`] and

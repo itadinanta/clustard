@@ -1,5 +1,5 @@
-//! Message serialization: the hand-rolled frame codec (DESIGN § 6,
-//! `[proposed]`). **Crate-internal** — callers speak ask/tell, never
+//! Message serialization: the hand-rolled frame codec (DESIGN § 6).
+//! **Crate-internal** — callers speak ask/tell, never
 //! frames. No serde, ever, in this crate (R-CMP / ADR-0003 spirit).
 //!
 //! Framed binary over an abstract duplex byte stream (carrier-agnostic,
@@ -352,7 +352,7 @@ pub(crate) fn decode(buf: &[u8]) -> Result<Frame> {
         }
         // Unknown type: there is no body-length field to frame past, so
         // the stream cannot be resynchronized — the reader Nacks
-        // `NotAccepted` and closes (examples/benchmark DESIGN deviation 4).
+        // `NotAccepted` and closes.
         _ => return Err(Error::NotAccepted),
     };
     // Trailing bytes after a complete frame mean a length lie upstream.

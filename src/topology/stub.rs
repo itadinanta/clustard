@@ -2,7 +2,7 @@
 //! (self), every lease granted. Single-node and cluster share **one code
 //! path** — HRW over the one-member view always says self and every
 //! message is local (R-SNG-1; parent ADR-0001 "D1 refinement", DESIGN
-//! § 5). Ported from rnkr-rs `rnkr-cluster/src/stub.rs`.
+//! § 5).
 //!
 //! With the stub the node must not depend on any TCP listener for correct
 //! operation (R-SNG-2).

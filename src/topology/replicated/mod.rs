@@ -18,8 +18,8 @@
 //! itself as placement owner and an absent/expired row); the LWW
 //! merge resolves it deterministically to the greater boot id, and the
 //! epoch lineage stays monotonic. Exclusive-mode adopters must pair
-//! this backend with application-level fencing (rnkr-rs: WAL
-//! generation checks).
+//! this backend with application-level fencing (generation checks on
+//! the app's own durable writes).
 
 mod seeds;
 mod service;

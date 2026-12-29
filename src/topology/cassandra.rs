@@ -10,8 +10,7 @@
 //! lease_epoch(target blob PRIMARY KEY, epoch bigint)                 -- durable
 //! ```
 //!
-//! Semantics are the Postgres store's, re-expressed in CQL and
-//! **verified live on Apache Cassandra 5.0.9** (live suite
+//! Semantics are the Postgres store's, re-expressed in CQL (live suite
 //! `tests/cassandra_store.rs`, `CLUSTARD_CASSANDRA_TEST=1`):
 //!
 //! - Liveness is the row TTL (`USING TTL ?`, integer seconds — Cassandra
@@ -25,7 +24,7 @@
 //!   rewrite would let the untouched cell expire first and split the row.
 //! - Conditional writes are LWTs: the `[applied]` boolean decides, and a
 //!   rejected LWT returns the current values in **unspecified column
-//!   order** (verified: `[applied], target, boot_id, node_id`), so this
+//!   order** (observed: `[applied], target, boot_id, node_id`), so this
 //!   store reads them by column name, never by position.
 //! - The epoch lives in a durable no-TTL table: a TTL-expired lease row
 //!   would otherwise restart the lineage at 1 (the Postgres
@@ -102,7 +101,7 @@ const EPOCH_CAS_ATTEMPTS: usize = 8;
 
 /// Budget for waiting out the secondary-index build lag: `CREATE INDEX`
 /// returns before the index is queryable (`IndexNotAvailableException`
-/// on reads until the build finishes), verified live on Cassandra 5.0.9.
+/// on reads until the build finishes).
 const INDEX_PROBE_ATTEMPTS: usize = 50;
 
 /// Delay between index-readiness probe attempts.
@@ -335,8 +334,7 @@ async fn wait_for_index(session: &Session, index_query: &PreparedStatement) -> R
 /// (non-ephemeral exclusivity).
 ///
 /// All expiry is the row TTL; acquire is a LWT insert plus the durable
-/// epoch bump; release deletes the row but never the lineage (verified
-/// live on Apache Cassandra 5.0.9).
+/// epoch bump; release deletes the row but never the lineage.
 #[derive(Debug)]
 pub struct CassandraStore {
     session: Session,
@@ -409,7 +407,7 @@ impl CassandraStore {
         context: &str,
     ) -> Result<LwtOutcome> {
         let rows = self.rows(statement, params, context).await?;
-        // The rejected-LWT column order is unspecified (verified live),
+        // The rejected-LWT column order is unspecified,
         // so the current values are paired with their column names.
         let names: Vec<String> = rows
             .column_specs()
@@ -525,7 +523,7 @@ impl CassandraStore {
 
 /// A conditional-write result: the `[applied]` verdict plus the rejected
 /// case's current values, keyed by column name (the rejected-LWT column
-/// **order** is unspecified — verified live — so lookups are by name).
+/// **order** is unspecified, so lookups are by name).
 struct LwtOutcome {
     applied: bool,
     values: Vec<(String, Option<CqlValue>)>,

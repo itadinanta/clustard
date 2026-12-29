@@ -1,14 +1,12 @@
 //! [`ClusterNode`]: the running cluster member — poll loop, lifecycle,
-//! the factory seam's owner (DESIGN § 9 / § 11, `[proposed]`; poll loop
-//! ported from rnkr-rs `ClusterLocator`, `[verified-in-rnkr]` mechanics).
+//! the factory seam's owner (DESIGN § 9 / § 11).
 //!
 //! Start: first heartbeat, then the first view fetch (placeable before
 //! serving), then spawn the loop. Per tick: heartbeat, members poll,
 //! apply view on content-hash change (unload/release moved-away targets
 //! via the registry, close departed peers), due batch lease renew
 //! (lost → halt). The loop checks the stop flag at the **top** of each
-//! iteration, not only via `watch::changed()` (the rnkr-rs hung-test
-//! lesson).
+//! iteration, not only via `watch::changed()`.
 //!
 //! `shutdown()` = stop loop → stop accepting (Nack `NotAccepted`) →
 //! drain or NACK inbound queue → `release_all` → `leave` → close peer
@@ -50,8 +48,7 @@ pub struct ClusterNodeBuilder {
     factory: Option<Arc<dyn Factory>>,
     config: Config,
     /// Serve the fabric on in-process duplex streams instead of binding
-    /// TCP (examples/benchmark spike, DESIGN § 8: the seam's single-node
-    /// carrier, R-SNG-2).
+    /// TCP (DESIGN § 8: the seam's single-node carrier, R-SNG-2).
     loopback: bool,
 }
 
@@ -96,8 +93,8 @@ impl ClusterNodeBuilder {
     }
 
     /// Serve the fabric over **in-process duplex streams** instead of a
-    /// TCP listener (the `Transport` seam's single-node carrier:
-    /// examples/benchmark spike; frames run the full codec + handshake path
+    /// TCP listener (the `Transport` seam's single-node carrier: frames
+    /// run the full codec + handshake path
     /// without sockets, and the node needs no listener, R-SNG-2). The
     /// default is TCP on the advertise address.
     pub fn loopback_transport(mut self) -> Self {
@@ -142,7 +139,7 @@ impl ClusterNodeBuilder {
         };
 
         // First heartbeat, then the first view fetch: placement must be
-        // answerable before the node serves (§ 11, rnkr start order).
+        // answerable before the node serves (§ 11).
         membership
             .heartbeat(&me, self.config.membership_ttl)
             .await?;
@@ -262,7 +259,7 @@ pub struct ClusterNode {
 }
 
 // Manual impl: the store/transport/factory fields are trait objects
-// without `Debug` (ported from rnkr-rs `ClusterLocator`).
+// without `Debug`.
 impl std::fmt::Debug for ClusterNode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClusterNode")
@@ -310,7 +307,7 @@ impl ClusterNode {
         let _ = self.stop.send(true);
         self.router.shutting_down.store(true, Ordering::Relaxed);
         // Inbound queues are drained unwritten / NACKed, not executed
-        // (the spike takes the NACK side of § 11's drain-or-NACK).
+        // (§ 11's drain-or-NACK, implemented as NACK-only).
         self.registry.shutdown().await;
         self.client.fail_pending().await;
         if let Err(err) = self.leases.release_all(&self.me).await {
@@ -356,8 +353,8 @@ fn spawn_poll_loop(
         });
         loop {
             // Stop flag at the TOP of the iteration, not only via the
-            // wait (rnkr-rs hung-test lesson: a `changed()`-only loop
-            // misses a stop that fired mid-tick).
+            // wait: a `changed()`-only loop misses a stop that fired
+            // mid-tick.
             if *stop.borrow_and_update() {
                 break;
             }
@@ -406,7 +403,7 @@ async fn renewal_tick(renewal: &mut Option<tokio::time::Interval>) {
     }
 }
 
-/// Swap the view and react (rnkr `apply_view` analogue): registry
+/// Swap the view and react: registry
 /// ephemeral move-out scan, then the swap, then close connections to
 /// departed members (R-MEM-6, § 3.1, § 10). Topology changes — members
 /// appearing, disappearing, or reappearing under a new boot id — are

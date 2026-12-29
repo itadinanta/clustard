@@ -1,5 +1,5 @@
 //! The ask/tell [`Client`]: send path, pending-ask table, retries
-//! (DESIGN § 7 send path, `[proposed]`).
+//! (DESIGN § 7 send path).
 //!
 //! The client is only obtainable from a running node
 //! ([`ClusterNode::client`](crate::ClusterNode::client)) — initialization
@@ -52,8 +52,8 @@ pub struct Client {
     /// Pending exchanges awaiting `Ack`/`Answer`/`Nack`, correlated by
     /// `msg_id` — ids are unique per node incarnation (§ 6), and
     /// `Ack`/`Nack` carry no `from`, so the id alone is the key; the
-    /// expected `from` rides in the entry for the answer check
-    /// (examples/benchmark DESIGN deviation 3). Std mutex: every critical
+    /// expected `from` rides in the entry for the answer check.
+    /// Std mutex: every critical
     /// section is a map operation, never held across an `await`, so the
     /// sync `on_ack`/`on_nack` conn-task hooks can lock it too.
     pending: StdMutex<HashMap<u64, PendingExchange>>,
@@ -102,8 +102,7 @@ struct PendingExchange {
     tx: oneshot::Sender<Exchange>,
 }
 
-// Manual impl: the pool/registry/pending fields are not `Debug`
-// (same pattern as rnkr-rs `ClusterLocator`).
+// Manual impl: the pool/registry/pending fields are not `Debug`.
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")

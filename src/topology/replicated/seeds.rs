@@ -4,8 +4,8 @@
 //! loop's** pace (never at store construction): a name that does not
 //! resolve yet is retried, so a k8s headless Service whose endpoint
 //! list is still filling converges without any restart — every
-//! resolved address is an individual seed candidate (§ 21.5, owner
-//! ruling 2026-12-28). The loop announces fabricated seed identities
+//! resolved address is an individual seed candidate (§ 21.5). The loop
+//! announces fabricated seed identities
 //! ([`seed_identity`]) into foca; the peer's `Feed` replaces the
 //! placeholders with the real member set. Once joined the loop
 //! suspends on the joined watch; a later `Idle` (isolation — e.g.
@@ -79,7 +79,7 @@ impl SeedResolver for SystemSeedResolver {
 /// this host's port). Loopback is deliberately *not* a same-host
 /// token: a loopback bind must not swallow the non-self A records of a
 /// multi-address seed name — every resolved address is an individual
-/// seed candidate (owner ruling 2026-12-28). The NAT caveat recorded
+/// seed candidate. The NAT caveat recorded
 /// in § 21.5 (filter misses, SWIM tolerates the self-probe) stands for
 /// the rest.
 pub(crate) fn is_self(addr: SocketAddr, own: SocketAddr) -> bool {
@@ -200,9 +200,9 @@ mod tests {
             "port is part of identity"
         );
 
-        // The fixed over-filter: a loopback bind used to treat every
-        // same-port address as self, swallowing the other A records of
-        // a multi-address seed name.
+        // A loopback bind must not treat every same-port address as
+        // self: that would swallow the other A records of a
+        // multi-address seed name.
         let own_loop = addr("127.0.0.1:7946");
         assert!(is_self(addr("127.0.0.1:7946"), own_loop));
         assert!(

@@ -1,5 +1,4 @@
-//! [`NodeIdentity`]: the node's identity tokens (DESIGN § 2,
-//! `[verified-in-rnkr]` — ported from rnkr-rs `identity.rs`).
+//! [`NodeIdentity`]: the node's identity tokens (DESIGN § 2).
 
 use uuid::Uuid;
 

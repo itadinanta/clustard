@@ -1,7 +1,8 @@
 //! [`TargetId`] — the **party** of messaging (DESIGN § 3): an opaque
-//! binary blob, capped by config. Apps that compose keys (rnkr-rs's
-//! `(partition, id)`) do so with their own framing *before* handing bytes
-//! over, so placement stays a pure function of bytes (§ 4, R-TGT-1/2).
+//! binary blob, capped by config. Apps that compose structured keys
+//! (e.g. `(partition, id)`) do so with their own framing *before*
+//! handing bytes over, so placement stays a pure function of bytes
+//! (§ 4, R-TGT-1/2).
 
 /// An opaque target id: the unit of placement, hosting and addressing.
 ///
